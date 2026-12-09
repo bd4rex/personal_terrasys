@@ -4,7 +4,7 @@
 
 ## 当前仓库
 
-- 仓库：[bd4rex/TerraSys](https://github.com/bd4rex/TerraSys)
+- 仓库：[bd4rex/personal_terrasys](https://github.com/bd4rex/personal_terrasys)
 - 可见性：公开
 - 默认分支：`main`
 - 本地远端：`origin`

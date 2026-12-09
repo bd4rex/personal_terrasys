@@ -68,7 +68,7 @@ sudo usermod -aG docker "$USER"
 
 ```bash
 sudo install -d -o "$USER" -g "$USER" -m 0750 /opt/terrasys
-git clone https://github.com/bd4rex/TerraSys.git /opt/terrasys/app
+git clone https://github.com/bd4rex/personal_terrasys.git /opt/terrasys/app
 cd /opt/terrasys/app
 ./terrasys.sh test-suite -Profile static
 ./terrasys.sh start

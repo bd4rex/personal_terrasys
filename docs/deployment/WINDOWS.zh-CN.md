@@ -21,7 +21,7 @@
 以下路径只是示例；脚本会动态解析仓库根目录，不要求必须使用 `D:` 盘。
 
 ```powershell
-git clone https://github.com/bd4rex/TerraSys.git D:\TerraSys
+git clone https://github.com/bd4rex/personal_terrasys.git D:\TerraSys
 Set-Location D:\TerraSys
 ```
 

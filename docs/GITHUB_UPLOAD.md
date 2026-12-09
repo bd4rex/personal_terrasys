@@ -4,7 +4,7 @@
 
 ## Current repository
 
-- Repository: [bd4rex/TerraSys](https://github.com/bd4rex/TerraSys)
+- Repository: [bd4rex/personal_terrasys](https://github.com/bd4rex/personal_terrasys)
 - Visibility: public
 - Default branch: `main`
 - Local remote: `origin`

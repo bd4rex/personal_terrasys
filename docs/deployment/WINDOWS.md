@@ -21,7 +21,7 @@ Keep the source checkout and Docker Desktop data on a local fixed disk. Do not p
 The path below is an example; the scripts resolve the repository root dynamically and do not require drive `D:`.
 
 ```powershell
-git clone https://github.com/bd4rex/TerraSys.git D:\TerraSys
+git clone https://github.com/bd4rex/personal_terrasys.git D:\TerraSys
 Set-Location D:\TerraSys
 ```
 
