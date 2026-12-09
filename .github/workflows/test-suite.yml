@@ -9,6 +9,10 @@ name: Test suite
 permissions:
   contents: read
 
+env:
+  # Match the API container's Python minor version.
+  PYTHON_VERSION: "3.12"
+
 concurrency:
   group: test-suite-${{ github.ref }}
   cancel-in-progress: true
@@ -27,6 +31,10 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
       - name: Install isolated test dependencies
         shell: pwsh
         run: python -m pip install -r tests/requirements.txt
@@ -63,6 +71,10 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
       - name: Install test dependencies
         run: python -m pip install -r tests/requirements.txt
       - name: Run actual SQL regressions in the dedicated test database
