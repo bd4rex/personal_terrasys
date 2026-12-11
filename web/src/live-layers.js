@@ -341,6 +341,8 @@ export class LiveLayersModule {
       if (this.requests.get(id) !== request || !this.visible.has(id)) return;
       this.statuses.set(id, "unavailable");
       this.counts.set(id, 0);
+      this.data.delete(id);
+      this.map.getSource(sourceId(id))?.setData(EMPTY_COLLECTION);
       console.warn(`Live layer ${id} failed`, error);
     } finally {
       if (this.requests.get(id) === request) this.requests.delete(id);

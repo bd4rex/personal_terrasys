@@ -94,7 +94,7 @@ Kiwix serves exact Chinese Wikipedia and Wikivoyage ZIMs under `/wiki/`. nginx k
 
 ### Media
 
-Uploaded images are decoded and validated before storage. The file name is based on SHA256, while metadata and its place or track owner live in PostGIS. Duplicate metadata can share one physical object. Deleting an owning record removes its links and removes the physical object only after the final SHA256 reference disappears. GeoJSON, GPX, and a manifest-protected ZIP containing personal records and media provide engine-neutral exits.
+Uploads verify the size and SHA256 of existing files or publish a flushed, verified temporary file by atomic replacement. The media insert is committed only after publication. Owner deletion cascades to the media records in the same transaction. Cleanup runs after commit, rechecks references by physical path under the media write lock, and retries pending files on API startup or orphan cleanup. Each personal ZIP uses a separate temporary file and one database snapshot. Missing media or a digest mismatch stops the export.
 
 ## Database evolution
 

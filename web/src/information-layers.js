@@ -4,6 +4,7 @@ const state = {
   catalog: { layers: [], candidates: [], enabledCount: 0 },
   runtime: { layers: [], readyCount: 0 },
   testing: new Set(),
+  pendingSettings: new Map(),
   testResults: new Map(),
   testEvents: [],
   loading: false,
@@ -283,15 +284,25 @@ async function refreshRuntime(silent = false) {
 async function updateSetting(id, changes) {
   const original = state.catalog.layers.find((item) => item.id === id);
   if (!original) return;
+  // Serialize edits per layer so the last switch/interval wins on both ends.
+  const previous = state.pendingSettings.get(id) || Promise.resolve();
+  const request = previous.catch(() => {}).then(() =>
+    api(`/live/settings/${encodeURIComponent(id)}`, { method: "PUT", body: JSON.stringify(changes) })
+  );
+  state.pendingSettings.set(id, request);
   try {
-    const result = await api(`/live/settings/${encodeURIComponent(id)}`, { method: "PUT", body: JSON.stringify(changes) });
+    const result = await request;
     Object.assign(original, result.layer);
     state.catalog.enabledCount = state.catalog.layers.filter((item) => item.enabled !== false).length;
+    if (state.pendingSettings.get(id) !== request) return;
     renderAll();
     showNotice(`${original.label}设置已保存，返回地图后生效`);
   } catch (error) {
+    if (state.pendingSettings.get(id) !== request) return;
     renderAll();
     showNotice(`保存失败：${error.message}`, true);
+  } finally {
+    if (state.pendingSettings.get(id) === request) state.pendingSettings.delete(id);
   }
 }
 

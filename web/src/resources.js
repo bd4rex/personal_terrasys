@@ -13,6 +13,9 @@ const state = {
   polling: null,
   jobStatesReady: false,
   knownJobStates: new Map(),
+  submittedJobs: new Set(),
+  refreshPending: false,
+  submittingBatch: false,
   inventoryDirty: false,
   inventoryWatcher: null,
   maintenancePolling: false,
@@ -87,7 +90,9 @@ function detectJobTransitions(jobs) {
   if (state.jobStatesReady) {
     for (const job of jobs) {
       const previous = state.knownJobStates.get(job.id);
-      if (previous && ["queued", "running"].includes(previous) && !["queued", "running"].includes(job.status)) {
+      if ((!previous || ["queued", "running"].includes(previous) || state.submittedJobs.has(job.id))
+          && ["succeeded", "failed", "cancelled"].includes(job.status)) {
+        state.submittedJobs.delete(job.id);
         if (job.status === "succeeded") announceResourceChange(job);
         state.inventoryDirty = true;
         terminalTransition = true;
@@ -144,6 +149,7 @@ async function watchInventoryRefresh(previousGeneratedAt) {
 
 async function refresh({ upstream = false, quiet = false, freshInventory = false } = {}) {
   if (state.refreshing) {
+    if (freshInventory) state.refreshPending = true;
     if (!quiet) showNotice("资源信息正在加载，请稍候");
     return;
   }
@@ -171,7 +177,8 @@ async function refresh({ upstream = false, quiet = false, freshInventory = false
     }
     state.inventory = inventory;
     state.maintenance = maintenance;
-    detectJobTransitions(maintenance.jobs || []);
+    // The inventory request may have started before a fast job finished.
+    if (detectJobTransitions(maintenance.jobs || [])) state.refreshPending = true;
     if (state.focusPackId) {
       const focusedPack = state.packs.find((pack) => pack.id === state.focusPackId);
       if (focusedPack && !focusedPack.installed) {
@@ -195,6 +202,10 @@ async function refresh({ upstream = false, quiet = false, freshInventory = false
     upstreamButton.classList.remove("loading");
     state.refreshing = false;
     icons();
+    if (state.refreshPending) {
+      state.refreshPending = false;
+      await refresh({ quiet: true, freshInventory: true });
+    }
   }
 }
 
@@ -251,6 +262,7 @@ async function pollMaintenance() {
   state.maintenancePolling = true;
   try {
     const maintenance = await api("/maintenance");
+    if (state.refreshing) return;
     const terminalTransition = detectJobTransitions(maintenance.jobs || []);
     state.maintenance = maintenance;
     renderNavigation();
@@ -258,7 +270,7 @@ async function pollMaintenance() {
     renderCatalog();
     renderTasks();
     icons();
-    if (terminalTransition) await refresh({ quiet: true, freshInventory: true });
+    if (terminalTransition || state.inventoryDirty) await refresh({ quiet: true, freshInventory: true });
   } catch (error) {
     console.warn("Maintenance polling failed", error);
   } finally {
@@ -684,12 +696,13 @@ function render() {
 async function createJob(packId, action) {
   try {
     const confirmToken = action === "remove" ? packId : undefined;
-    await api("/maintenance/jobs", {
+    const job = await api("/maintenance/jobs", {
       method: "POST",
       body: JSON.stringify({ resourceId: packId, action, confirmToken })
     });
+    if (job?.id) state.submittedJobs.add(job.id);
     state.menuPackId = null;
-    await refresh({ quiet: true });
+    await refresh({ quiet: true, freshInventory: true });
     render();
     highlightActivityRail();
     showNotice(`${packName(state.packs.find((pack) => pack.id === packId) || { id: packId })}已加入任务队列`);
@@ -699,24 +712,30 @@ async function createJob(packId, action) {
 }
 
 async function createBulkJobs(packIds, action) {
+  if (state.submittingBatch) return;
+  state.submittingBatch = true;
+  const failed = [];
   try {
     for (const packId of packIds) {
-      await api("/maintenance/jobs", {
-        method: "POST",
-        body: JSON.stringify({
-          resourceId: packId,
-          action,
-          confirmToken: action === "remove" ? packId : undefined
-        })
-      });
+      try {
+        const job = await api("/maintenance/jobs", {
+          method: "POST",
+          body: JSON.stringify({ resourceId: packId, action, confirmToken: action === "remove" ? packId : undefined })
+        });
+        if (job?.id) state.submittedJobs.add(job.id);
+        state.selected.delete(packId);
+      } catch (error) {
+        failed.push(`${packId}（${error.message}）`);
+      }
     }
-    state.selected.clear();
-    await refresh({ quiet: true });
+    await refresh({ quiet: true, freshInventory: true });
     render();
-    highlightActivityRail();
-    showNotice(`${packIds.length} 项任务已加入队列`);
-  } catch (error) {
-    requestError(error);
+    const accepted = packIds.length - failed.length;
+    if (accepted) highlightActivityRail();
+    const summary = `${accepted} 项任务已加入队列`;
+    showNotice(failed.length ? `${summary}，${failed.length} 项未确认受理。请检查 ${failed.slice(0, 3).join("、")}` : summary, failed.length > 0);
+  } finally {
+    state.submittingBatch = false;
   }
 }
 

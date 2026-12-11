@@ -18,6 +18,10 @@ if (-not (Test-Path -LiteralPath $payload -PathType Container)) {
 }
 
 & (Join-Path $PSScriptRoot "verify-offline-kit.ps1") -KitDirectory $kit | Out-Host
+$kitInfo = Get-Content -Raw -LiteralPath $kitInfoPath | ConvertFrom-Json
+if (-not $SkipImageLoad -and (-not $kitInfo.includesDockerImages -or -not (Test-Path -LiteralPath $imageArchive -PathType Leaf))) {
+  throw "This kit has no Docker image archive. Use a complete kit or supply images separately with -SkipImageLoad."
+}
 
 $target = [IO.Path]::GetFullPath($TargetDirectory).TrimEnd('\')
 if (Test-Path -LiteralPath $target) {
@@ -50,7 +54,6 @@ if ($PrepareOnly) {
   exit 0
 }
 
-$kitInfo = Get-Content -Raw -LiteralPath $kitInfoPath | ConvertFrom-Json
 if ($kitInfo.nominatimIndexIncluded) {
   $nominatimArchive = Join-Path $kit ([string]$kitInfo.nominatimIndexArchive).Replace('/', '\')
   if (-not (Test-Path -LiteralPath $nominatimArchive -PathType Leaf)) {
@@ -102,7 +105,11 @@ if ($kitInfo.osmCartoIncluded) {
 
 & (Join-Path $target "scripts\start-terrasys.ps1") -NoBuild
 $backupRoot = Join-Path $target "backups"
-$latestBackup = Get-ChildItem -LiteralPath $backupRoot -Directory | Sort-Object Name -Descending | Select-Object -First 1
+$latestBackup = if ($kitInfo.PSObject.Properties['databaseBackup'] -and $kitInfo.databaseBackup) {
+  Get-Item -LiteralPath (Join-Path $backupRoot ([string]$kitInfo.databaseBackup))
+} else {
+  Get-ChildItem -LiteralPath $backupRoot -Directory | Sort-Object Name -Descending | Select-Object -First 1
+}
 if (-not $latestBackup) { throw "The restored payload contains no database backup." }
 & (Join-Path $target "scripts\restore-terrasys.ps1") -BackupDirectory $latestBackup.FullName
 & (Join-Path $target "scripts\health-check.ps1") | Out-Host

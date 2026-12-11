@@ -18,6 +18,8 @@
     "scripts/restore-offline-kit.ps1",
     "scripts/verify-offline-kit.ps1",
     "scripts/offline-kit-support.ps1",
+    "scripts/recovery-images.ps1",
+    "scripts/test-offline-recovery.ps1",
     "scripts/offline-map-snapshot.ps1",
     "scripts/map-version-utils.ps1",
     "scripts/build-region-pack.ps1",
@@ -25,6 +27,7 @@
     "services/docker-compose.yml",
     "services/api/requirements.txt",
     "services/api/app/main.py",
+    "services/postgis/migrations/009_gpx_import_receipts.sql",
     "mcp/terrasys_mcp.py",
     "web/index.html"
   ],

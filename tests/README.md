@@ -19,12 +19,14 @@ Run these commands from the project directory:
 pwsh -NoProfile -File ./tests/run-suite.ps1 -Profile static
 pwsh -NoProfile -File ./tests/run-suite.ps1 -Profile browser
 pwsh -NoProfile -File ./tests/run-suite.ps1 -Profile full
-pwsh -NoProfile -File ./tests/run-suite.ps1 -Profile recovery
+pwsh -NoProfile -File ./tests/run-suite.ps1 -Profile recovery -RecoveryContext terrasys-drill
 ```
 
 Every profile also runs deterministic reliability tests: standard MCP subprocesses, real FastAPI requests with transaction fixtures, delayed frontend responses, cache/AIS lifecycle, offline-project copying, and map/restore failure injection. These tests use temporary directories and mocked Docker commands; they do not operate the personal database or installed maps. Python 3.11+, Node.js 20+ and PowerShell 7 are required. Install `python -m pip install -r tests/requirements.txt` in a virtual environment, then pass its Python path through `-PythonExecutable` when needed.
 
-Actual PostGIS tests only run with an explicit `TERRASYS_TEST_DATABASE_URL` pointing to an empty dedicated database named `terrasys_reliability_test`. Never use the personal database. CI provisions that disposable database in a separate Linux job; locally these three SQL tests are reported as skipped when it is absent. All other reliability checks run without Docker.
+Actual PostGIS tests only run with an explicit `TERRASYS_TEST_DATABASE_URL` pointing to an empty dedicated database named `terrasys_reliability_test`. Never use the personal database. CI provisions that disposable database in a separate Linux job; locally these five SQL tests are reported as skipped when it is absent. All other reliability checks run without Docker.
+
+Full recovery uses a separate empty Docker engine on the same host with the kit and work paths available for bind mounts. It loads the archive, disables pulls and checks image IDs. For a separate data-only drill with cached images, see the [recovery guide](../docs/OFFLINE_RECOVERY.md).
 
 The browser profiles build `terrasys-ui-test:suite` and share the `terrasys-web` network namespace. Use `-SkipImageBuild` to reuse an existing image during repeated runs; do not skip the build after changing a test or its baseline.
 

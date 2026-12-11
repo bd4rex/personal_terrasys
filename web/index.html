@@ -11,7 +11,7 @@
     <link rel="icon" type="image/png" sizes="16x16" href="/assets/brand/terrasys-favicon-16.png?v=1" />
     <link rel="apple-touch-icon" href="/assets/brand/terrasys-app-icon.png" />
     <link rel="stylesheet" href="/vendor/maplibre/maplibre-gl.css" />
-    <link rel="stylesheet" href="/src/app.css?v=20260810-1" />
+    <link rel="stylesheet" href="/src/app.css?v=20261211-1" />
   </head>
   <body class="panel-collapsed">
     <div id="map" aria-label="个人离线地图"></div>
@@ -392,6 +392,10 @@
 
     <div id="coordinateReadout" class="coordinate-readout">118.00000, 32.45000</div>
     <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+    <div id="refreshWarning" class="toast refresh-warning" role="status" hidden>
+      <span id="refreshMessage"></span>
+      <button id="retryRefresh" type="button">仅刷新列表</button>
+    </div>
 
     <dialog id="resourceManagerDialog" class="editor-dialog resource-manager-dialog" aria-describedby="resourceManagerSubtitle">
       <div class="resource-manager-shell">
@@ -536,6 +540,6 @@
     <script src="/vendor/maplibre-contour/index.min.js"></script>
     <script src="/vendor/lucide/lucide.min.js"></script>
   <script src="/src/map-style.js?v=20260803-1"></script>
-    <script type="module" src="/src/app.js?v=20260810-1"></script>
+    <script type="module" src="/src/app.js?v=20261211-1"></script>
   </body>
 </html>

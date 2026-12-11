@@ -204,6 +204,8 @@ Each backup contains:
 - `media/`: personal image files, when present;
 - `manifest.json`: file sizes and SHA256 hashes.
 
+The dump and photo list share one PostgreSQL snapshot. Publication checks each referenced file against its recorded size and SHA256. A missing or changed file aborts the backup before pruning. Backup and restore share a lock. Use the exact directory printed at completion, including the fractional seconds and unique suffix on new backups.
+
 The default retention is 14. To choose another count:
 
 ```powershell
@@ -238,7 +240,7 @@ Create a complete kit after the normal health and smoke tests pass:
 D:\TerraSys\create-offline-kit.cmd
 ```
 
-The command first checks free space, creates a fresh personal backup; copies the application, every installed map pack and source, shared capability PBF, route graph, elevation grids, both Kiwix archives, global overview sources, weather, nautical data, and the OSM Carto source; snapshots both Nominatim and the OSM Carto database; exports runtime/build/test Docker images; then writes and verifies a SHA256 manifest. Kits are written to `D:\TerraSys\offline-kit\<timestamp>`. After verification, the default policy retains the latest valid kit and deletes failed or older kit directories through path-guarded cleanup.
+The command first checks free space, creates a fresh personal backup; copies the application, every installed map pack and source, shared capability PBF, route graph, elevation grids, both Kiwix archives, global overview sources, weather, nautical data, and the OSM Carto source; snapshots both Nominatim and the OSM Carto database; exports runtime/build/test Docker images; then writes and verifies a SHA256 manifest. Kits are written to `D:\TerraSys\offline-kit\<timestamp>`. Retention protects the newest complete kit even when the latest snapshot omits images. See the [offline recovery guide](OFFLINE_RECOVERY.md) for refresh, retention and drill modes.
 
 Verify an existing kit without restoring it:
 
@@ -246,13 +248,13 @@ Verify an existing kit without restoring it:
 D:\TerraSys\verify-offline-kit.cmd -KitDirectory D:\TerraSys\offline-kit\YYYYMMDD-HHMMSS
 ```
 
-Run a non-destructive isolated recovery drill:
+Run a full drill with an empty local Docker engine accessible through the chosen context.
 
 ```powershell
-D:\TerraSys\test-offline-recovery.cmd -KitDirectory D:\TerraSys\offline-kit\YYYYMMDD-HHMMSS
+D:\TerraSys\test-offline-recovery.cmd -RecoveryContext terrasys-drill -KitDirectory D:\TerraSys\offline-kit\YYYYMMDD-HHMMSS
 ```
 
-The drill creates temporary containers on a Docker `--internal` network, restores PostGIS, media, and the Nominatim snapshot, starts the packaged Valhalla and Kiwix products, then verifies API health/status/search/export, address search, routing/elevation, encyclopedia access, Martin sources, nginx proxying, PMTiles headers, restored row counts, and blocked external routing. A full replacement-machine restore also restores the packaged OSM Carto volume before startup. The drill removes temporary resources afterward; the JSON result remains under `runtime/recovery-audit`.
+The drill creates temporary containers on a Docker `--internal` network, restores PostGIS, media, and the Nominatim snapshot, starts the packaged Valhalla and Kiwix products, then verifies API health/status/search/export, address search, routing/elevation, encyclopedia access, Martin sources, nginx proxying, PMTiles headers, restored row counts, and blocked external routing. A full replacement-machine restore also restores the packaged OSM Carto volume before startup. The drill removes temporary containers, volumes and the network. Loaded images remain in the disposable engine. The JSON result remains under `runtime/recovery-audit`.
 
 ## Docker storage reclamation
 

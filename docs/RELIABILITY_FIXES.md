@@ -1,10 +1,20 @@
 # Reliability upgrade notes
 
-> English | [简体中文](RELIABILITY_FIXES.zh-CN.md) · 2026-09-06
+> English | [简体中文](RELIABILITY_FIXES.zh-CN.md) · 2026-12-11
 
-This change addresses the reliability findings from the September project review. It changes source code and adds regression tests; applying database migrations, rebuilding images, refreshing large offline kits, and exercising the full service stack remain deployment steps.
+## December review and upgrade
 
-## Review coverage
+Create and verify a personal backup before deploying. Stop and start the stack through its standard entry points to update the API, maintenance worker and migrations. Migration `009_gpx_import_receipts.sql` adds import receipts. GPX uploads with an `Idempotency-Key` store the request ID, digest and track IDs. A retry within seven days returns the original result. Subsequent keyed imports remove expired receipts. The browser keeps a pending key on the current page until it receives a successful response. Selecting the file again after success starts a new import.
+
+| Findings | Changes |
+| --- | --- |
+| 1, 2, 7, 8, 15 | Verified file publication, cleanup by path after commit, independent ZIP snapshots and rejection of incomplete media. See [media lifecycle](ARCHITECTURE.md). |
+| 3, 6 | The database dump and media list use the same snapshot. Backups and restores are mutually exclusive. Incomplete staged backups cannot replace earlier recovery points. |
+| 4, 5, 14 | Refresh verifies the existing kit before publishing a verified candidate. Retention protects the last complete kit. Full offline drills use an empty Docker engine. See the [recovery guide](OFFLINE_RECOVERY.md). |
+| 9, 10, 11 | A failed refresh after a successful write can be retried separately. Place editor sessions guard against double submission. Older search and refresh responses cannot overwrite newer results. |
+| 12, 13 | Workers check cancellation markers when claiming jobs and before starting commands. Batch actions preserve failed selections, report partial acceptance and refresh jobs already complete on their first poll. |
+
+## September review coverage
 
 | Review items | Fixes and regression coverage |
 | --- | --- |

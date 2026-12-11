@@ -205,6 +205,50 @@ test("catalog disable cancels a visible live layer and stops its polling", async
   assert.equal(fixture.sources.get("live-aircraft-source").writes, 0);
 });
 
+test("failed refresh removes obsolete features even after a style reload", async () => {
+  const fixture = await liveFixture();
+  fixture.live.setVisible("aircraft", true);
+  fixture.requests[0].resolve(collection("old"));
+  await flush();
+  const failed = fixture.live.refresh("aircraft", true);
+  fixture.requests[1].reject(Error("connection lost"));
+  await failed;
+  assert.equal(fixture.sources.get("live-aircraft-source").data.features.length, 0);
+  fixture.resetStyle();
+  fixture.live.ensureLayers();
+  assert.equal(fixture.sources.get("live-aircraft-source").data.features.length, 0);
+});
+
+test("successive settings for one layer are serialized while other layers remain responsive", async () => {
+  const source = informationSource.slice(informationSource.indexOf("async function updateSetting("), informationSource.indexOf("async function testSource("));
+  const state = { catalog: { layers: [{ id: "vessels" }, { id: "aircraft" }] }, pendingSettings: new Map() };
+  const requests = [];
+  const context = vm.createContext({
+    state, renderAll: noop, showNotice: noop,
+    api: (url, options) => {
+      const request = { url, body: JSON.parse(options.body), ...deferred() };
+      requests.push(request);
+      return request.promise;
+    }
+  });
+  vm.runInContext(source, context);
+  const off = context.updateSetting("vessels", { enabled: false });
+  const on = context.updateSetting("vessels", { enabled: true });
+  const other = context.updateSetting("aircraft", { enabled: true });
+  await flush();
+  assert.deepEqual(requests.map((r) => r.url), ["/live/settings/vessels", "/live/settings/aircraft"]);
+  requests[1].resolve({ layer: requests[1].body });
+  await other;
+  requests[0].resolve({ layer: requests[0].body });
+  await off;
+  await flush();
+  requests[2].resolve({ layer: requests[2].body });
+  await on;
+  assert.equal(state.catalog.layers[0].enabled, true);
+  assert.equal(state.catalog.enabledCount, 2);
+  assert.equal(state.pendingSettings.size, 0);
+});
+
 test("failed live requests respect the configured interval before retry", async () => {
   const fixture = await liveFixture();
   fixture.live.setVisible("aircraft", true);
@@ -232,7 +276,7 @@ function routeFixture() {
   const context = vm.createContext({
     console, state, elements, AbortController,
     icons: noop, updateRoutePanel: noop, updateRouteSource: noop, updateRouteCoverageStatus: noop,
-    rememberRouteLocation: noop, setMode: noop, showToast: noop, refreshData: async () => {},
+    rememberRouteLocation: noop, setMode: noop, showToast: noop, refreshAfterWrite: async () => true,
     renderRouteResult: () => { elements.routeSaveButton.disabled = false; },
     maplibregl: { LngLatBounds: class { extend() { return this; } } },
     document: { body: { classList: { contains: () => false, remove: noop } }, querySelectorAll: () => [] },
@@ -391,4 +435,150 @@ test("clearing or dismissing suggestions prevents both late results and error fa
   await dismissed;
   assert.equal(fixture.elements.searchSuggestions.hidden, true);
   assert.equal(fixture.requests[1].signal.aborted, true);
+});
+
+function personalFixture() {
+  const messages = [];
+  const submit = { disabled: false };
+  const state = { searchQuery: "", searchIntent: 0, refreshId: 0, map: { getSource: noop } };
+  const elements = new Proxy({
+    placeDialog: { open: false, close() { this.open = false; }, showModal() { this.open = true; } },
+    placeForm: { querySelector: () => submit },
+    placeCollectionChoices: { querySelectorAll: () => [] },
+    gpxInput: { files: [{ name: "tracks.gpx", size: 98, lastModified: 1 }] },
+    refreshWarning: { hidden: true }
+  }, { get: (obj, key) => obj[key] ??= { value: "" } });
+  const context = vm.createContext({
+    state, elements, setTimeout: noop, crypto: require("node:crypto").webcrypto,
+    FormData: class { append() {} }, showToast: (message) => messages.push(message),
+    featureTags: () => [], featureCollections: () => [], renderPlaceCollectionChoices: noop,
+    setMode: noop, updateStatus: noop, renderCollectionControls: noop, updateListCaption: noop,
+    renderPersonalList: noop, updateSearchMap: noop, api: async () => []
+  });
+  loadFunctions(context, ["refreshData", "refreshAfterWrite", "retryPersonalRefresh", "importGpx",
+    "openPlaceDialog", "savePlace", "newOperationId"]);
+  return { state, elements, messages, context, submit };
+}
+
+test("GPX refresh failure retains the commit result and retries only GETs", async () => {
+  const { context, elements, messages } = personalFixture();
+  let failed = true;
+  const keys = [];
+  context.api = async (url, options) => {
+    if (url === "/imports/gpx") {
+      keys.push(options.headers["Idempotency-Key"]);
+      return { count: 2 };
+    }
+    if (failed && url === "/status") throw Error("status timeout");
+    return [];
+  };
+  await context.importGpx();
+  assert.match(messages[0], /已导入 2 条轨迹/);
+  assert.match(elements.refreshMessage.textContent, /已导入 2 条轨迹.*刷新失败/);
+  assert.equal(elements.refreshWarning.hidden, false);
+  failed = false;
+  await context.retryPersonalRefresh();
+  assert.equal(elements.refreshWarning.hidden, true);
+  assert.equal(keys.length, 1);
+});
+
+test("GPX resubmission reuses the operation key only until a response is received", async () => {
+  const { context } = personalFixture();
+  const keys = [];
+  context.api = async (url, options) => {
+    if (url !== "/imports/gpx") return [];
+    keys.push(options.headers["Idempotency-Key"]);
+    if (keys.length === 1) throw Error("response lost");
+    return { count: 1 };
+  };
+  await context.importGpx();
+  await context.importGpx();
+  await context.importGpx();
+  assert.ok(keys[0]);
+  assert.equal(keys[0], keys[1]);
+  assert.notEqual(keys[1], keys[2]);
+});
+
+test("repeated submit stores a place once and late success cannot close the next editor", async () => {
+  const { context, elements, submit } = personalFixture();
+  const writes = [];
+  const event = { preventDefault: noop };
+  context.api = (url, options) => {
+    if (!options) return [];
+    const request = { ...deferred(), payload: JSON.parse(options.body) };
+    writes.push(request);
+    return request.promise;
+  };
+  context.openPlaceDialog([1, 2]);
+  elements.placeName.value = "A";
+  const saving = context.savePlace(event);
+  await context.savePlace(event);
+  assert.equal(writes.length, 1);
+  assert.ok(writes[0].payload.id);
+  assert.equal(submit.disabled, true);
+  elements.placeDialog.close();
+  context.openPlaceDialog([3, 4]);
+  elements.placeName.value = "B";
+  const savingB = context.savePlace(event);
+  writes[0].resolve({});
+  await saving;
+  assert.equal(elements.placeDialog.open, true);
+  assert.equal(submit.disabled, true);
+  assert.notEqual(writes[0].payload.id, writes[1].payload.id);
+  writes[1].reject(Error("timeout"));
+  await savingB;
+  assert.equal(submit.disabled, false);
+  const retry = context.savePlace(event);
+  assert.equal(writes[2].payload.id, writes[1].payload.id);
+  writes[2].resolve({});
+  await retry;
+  assert.equal(elements.placeDialog.open, false);
+});
+
+test("older refresh cannot replace new personal rows or a newer search intent", async () => {
+  const { state, context } = personalFixture();
+  const slow = deferred();
+  context.api = async () => [state.searchQuery];
+  context.unifiedSearch = (q) => q === "A" ? slow.promise : [q];
+  state.searchQuery = "A";
+  const first = context.refreshData();
+  state.searchQuery = "B";
+  await context.refreshData();
+  slow.resolve(["A"]);
+  assert.equal(await first, false);
+  for (const field of ["places", "tracks", "collections", "searchResults"]) assert.equal(state[field][0], "B");
+  const last = context.refreshData();
+  state.searchIntent++;
+  state.searchQuery = "";
+  state.resultMode = "nearby";
+  state.searchResults = ["nearby"];
+  assert.equal(await last, false);
+  assert.equal(state.searchResults[0], "nearby");
+});
+
+test("partial batch keeps failed selections, updates successes and notices fast completion", async () => {
+  const source = fs.readFileSync(path.join(__dirname, "../web/src/resources.js"), "utf8");
+  const state = { selected: new Set(["A", "B", "C"]), knownJobStates: new Map(), submittedJobs: new Set() };
+  const attempted = [], notices = [], updates = [];
+  const context = vm.createContext({
+    state, render: noop, highlightActivityRail: noop, announceResourceChange: (job) => updates.push(job.id),
+    showNotice: (message) => notices.push(message), api: async (url, options) => {
+      const id = JSON.parse(options.body).resourceId;
+      attempted.push(id);
+      if (id === "B") throw Error("409");
+      return { id };
+    },
+    refresh: async () => context.detectJobTransitions([{ id: "A", status: "succeeded" }, { id: "C", status: "queued" }])
+  });
+  vm.runInContext(source.slice(source.indexOf("function detectJobTransitions"), source.indexOf("async function api("))
+    + source.slice(source.indexOf("async function createBulkJobs"), source.indexOf("async function showVersions")), context);
+  assert.equal(context.detectJobTransitions([{ id: "historical", status: "succeeded" }]), false);
+  await context.createBulkJobs([...state.selected], "remove");
+  assert.deepEqual(attempted, ["A", "B", "C"]);
+  assert.deepEqual([...state.selected], ["B"]);
+  assert.deepEqual([...state.submittedJobs], ["C"]);
+  assert.match(notices[0], /2 项.*1 项.*B/);
+  assert.deepEqual(updates, ["A"]);
+  assert.equal(context.detectJobTransitions([{ id: "A", status: "succeeded" }, { id: "C", status: "succeeded" }]), true);
+  assert.deepEqual(updates, ["A", "C"]);
 });

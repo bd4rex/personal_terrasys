@@ -1,6 +1,7 @@
 param(
   [Parameter(Mandatory = $true)]
-  [string]$KitDirectory
+  [string]$KitDirectory,
+  [switch]$NoReceipt
 )
 
 $ErrorActionPreference = "Stop"
@@ -14,7 +15,7 @@ $parsedManifest = Get-Content -Raw -LiteralPath $manifestPath | ConvertFrom-Json
 $entries = @($parsedManifest)
 if ($entries.Count -lt 1) { throw "Offline-kit manifest is empty." }
 $verificationPath = Join-Path $kit "verification.json"
-if (Test-Path -LiteralPath $verificationPath) {
+if (-not $NoReceipt -and (Test-Path -LiteralPath $verificationPath)) {
   Remove-Item -LiteralPath $verificationPath -Force
 }
 $kitInfoPath = Join-Path $kit "kit-info.json"
@@ -22,6 +23,7 @@ if (-not (Test-Path -LiteralPath $kitInfoPath -PathType Leaf)) { throw "Offline-
 $kitInfo = Get-Content -Raw -LiteralPath $kitInfoPath | ConvertFrom-Json
 
 $verifiedBytes = [int64]0
+$byPath = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
 foreach ($entry in $entries) {
   $relative = ([string]$entry.Path).Replace('\', '/')
   $segments = @($relative.Split('/'))
@@ -35,7 +37,8 @@ foreach ($entry in $entries) {
   if (-not (Test-Path -LiteralPath $candidate -PathType Leaf)) {
     throw "Offline-kit file is missing: $relative"
   }
-  $file = Get-Item -LiteralPath $candidate
+  $byPath.Add($relative, $entry)
+  $file = Get-Item -LiteralPath $candidate -Force
   if ($file.Length -ne [int64]$entry.Bytes) {
     throw "Offline-kit size mismatch: $relative"
   }
@@ -48,6 +51,36 @@ foreach ($entry in $entries) {
 
 $projectComplete = $false
 $imagesComplete = $false
+$backupName = if ($kitInfo.PSObject.Properties['databaseBackup']) { [string]$kitInfo.databaseBackup } else { '' }
+if ([int]$kitInfo.schemaVersion -ge 5 -or $backupName) {
+  if (-not $byPath.ContainsKey('kit-info.json') -or $backupName -notmatch '^[a-zA-Z0-9_-][a-zA-Z0-9_.-]*$') {
+    throw "Offline kit lacks a valid, checksum-covered databaseBackup selection."
+  }
+  $backupPrefix = "payload/TerraSys/backups/$backupName/"
+  $innerPath = $backupPrefix + 'manifest.json'
+  if (-not $byPath.ContainsKey($innerPath)) { throw "Personal backup manifest is missing: $innerPath" }
+  $inner = @(Get-Content -Raw -LiteralPath (Join-Path $kit $innerPath) | ConvertFrom-Json)
+  $innerPaths = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+  foreach ($file in $inner) {
+    $relative = ([string]$file.Path).Replace('\', '/')
+    $full = $backupPrefix + $relative
+    # Every outer entry has already passed path, size and hash checks.
+    if (-not $innerPaths.Add($relative) -or -not $byPath.ContainsKey($full) -or
+        [int64]$file.Bytes -ne [int64]$byPath[$full].Bytes -or $file.SHA256 -ne $byPath[$full].SHA256) {
+      throw "Personal backup entry is missing or inconsistent: $full"
+    }
+  }
+  $dumpName = if (Test-Path -LiteralPath (Join-Path $kit ($backupPrefix + 'terrasys.dump'))) { 'terrasys.dump' } else { 'personal_gis.dump' }
+  if (-not $innerPaths.Contains($dumpName) -or [int64]$byPath[$backupPrefix + $dumpName].Bytes -le 0) {
+    throw "Personal database dump is missing from the selected backup."
+  }
+  foreach ($entryPath in $byPath.Keys) {
+    if ($entryPath.StartsWith($backupPrefix + 'media/', [StringComparison]::Ordinal) -and
+        -not $innerPaths.Contains($entryPath.Substring($backupPrefix.Length))) {
+      throw "Media is not protected by the personal backup manifest: $entryPath"
+    }
+  }
+}
 $includesDockerImages = $kitInfo.PSObject.Properties['includesDockerImages'] -and [bool]$kitInfo.includesDockerImages
 if ([int]$kitInfo.schemaVersion -ge 5) {
   $contractEntry = "payload/TerraSys/config/offline-kit.json"
@@ -79,6 +112,12 @@ if ([int]$kitInfo.schemaVersion -ge 5) {
         }
       }
       if (-not $found) { throw "Offline-kit Docker image inventory is incomplete: $required" }
+      if ($kitInfo.PSObject.Properties['dockerImageIds'] -and $kitInfo.dockerImageIds) {
+        $identity = $kitInfo.dockerImageIds.PSObject.Properties[$candidate]
+        if (-not $identity -or $identity.Value -notmatch '^sha256:[a-f0-9]{64}$') {
+          throw "Offline-kit Docker image ID is missing or invalid: $candidate"
+        }
+      }
     }
     $imagesComplete = $true
   }
@@ -89,7 +128,8 @@ else {
 if ($includesDockerImages -and -not ($entries.Path -contains "docker/terrasys-images.tar")) {
   throw "Offline-kit metadata references a missing Docker image archive."
 }
-$rebuildReady = $projectComplete -and $imagesComplete
+$rebuildReady = $projectComplete -and $imagesComplete -and
+  (-not $kitInfo.advancedCapabilities -or $kitInfo.nominatimIndexIncluded)
 
 if ($kitInfo.advancedCapabilities) {
   foreach ($relative in @(
@@ -149,10 +189,12 @@ $verification = [ordered]@{
   files = $entries.Count
   bytes = $verifiedBytes
 }
-$verificationTempPath = "$verificationPath.tmp"
-$verificationJson = $verification | ConvertTo-Json -Depth 5
-[IO.File]::WriteAllText($verificationTempPath, $verificationJson, [Text.UTF8Encoding]::new($false))
-Move-Item -LiteralPath $verificationTempPath -Destination $verificationPath -Force
+if (-not $NoReceipt) {
+  $verificationTempPath = "$verificationPath.tmp"
+  $verificationJson = $verification | ConvertTo-Json -Depth 5
+  [IO.File]::WriteAllText($verificationTempPath, $verificationJson, [Text.UTF8Encoding]::new($false))
+  Move-Item -LiteralPath $verificationTempPath -Destination $verificationPath -Force
+}
 
 [pscustomobject]@{
   Status = "verified"

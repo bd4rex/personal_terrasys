@@ -100,6 +100,10 @@ const state = {
   listFilter: "all",
   collectionFilter: "all",
   searchQuery: "",
+  refreshId: 0,
+  searchIntent: 0,
+  placeSession: null,
+  importAttempt: null,
   resultMode: null,
   resultLabel: "",
   searchResults: [],
@@ -152,7 +156,7 @@ function cacheElements() {
     "mapSourcePopover", "mapSourceCloseButton", "mapSourceStatus", "mapCoverageStatus",
     "coveragePrompt", "coveragePromptTitle", "coveragePromptText",
     "coverageDownloadButton", "coverageCloseButton", "modeBanner",
-    "modeText", "cancelModeButton", "coordinateReadout", "toast", "placeDialog",
+    "modeText", "cancelModeButton", "coordinateReadout", "toast", "refreshWarning", "refreshMessage", "retryRefresh", "placeDialog",
     "placeDialogTitle", "placeCoordinates", "placeForm", "placeId", "placeVersion", "placeName",
     "placeCategory", "placeProvince", "placeTags", "placeRating", "placeNote", "placeCollectionChoices",
     "longitude", "latitude", "gpxInput", "photoInput", "detailPanel",
@@ -1777,9 +1781,13 @@ async function showNearbyResults() {
     window.open(`/api/tracks/${encodeURIComponent(selected.feature.properties.id)}.gpx`, "_blank", "noopener");
     return;
   }
+  const intent = ++state.searchIntent;
+  closeSearchSuggestions();
   try {
     const [longitude, latitude] = selected.coordinate;
     const nearby = await api(`/reference/nearby?longitude=${longitude}&latitude=${latitude}&radius_m=2000&limit=50`);
+    if (intent !== state.searchIntent || selected !== state.selectedMapFeature) return;
+    state.searchIntent += 1;
     state.searchQuery = "";
     state.resultMode = "nearby";
     state.resultLabel = `${elements.detailTitle.textContent}附近`;
@@ -1791,7 +1799,7 @@ async function showNearbyResults() {
     document.querySelector('[data-tab="personal"]').click();
     showToast(`找到 ${state.searchResults.length} 个附近地点`);
   } catch (error) {
-    showToast(error.message, true);
+    if (intent === state.searchIntent && selected === state.selectedMapFeature) showToast(error.message, true);
   }
 }
 
@@ -1834,8 +1842,7 @@ async function deleteSelectedPersonalRecord() {
     const path = selected.kind === "track" ? "tracks" : "places";
     await api(`/${path}/${encodeURIComponent(props.id)}`, { method: "DELETE" });
     closeMapFeatureDetail();
-    await refreshData();
-    showToast(`${type}已删除`);
+    await refreshAfterWrite(`${type}已删除`);
   } catch (error) {
     showToast(error.message, true);
   }
@@ -2352,7 +2359,9 @@ async function runRoute() {
 async function saveRouteTrack() {
   const result = state.route.result;
   const input = state.route.resultInput;
-  if (!result?.geometry || !input) return;
+  if (!result?.geometry || !input || state.route.saving === result) return;
+  state.route.saving = result;
+  elements.routeSaveButton.disabled = true;
   const [start, end] = input.locations;
   const activities = { auto: "driving", bicycle: "cycling", pedestrian: "walking" };
   try {
@@ -2367,10 +2376,12 @@ async function saveRouteTrack() {
         geometry: result.geometry
       })
     });
-    await refreshData();
-    showToast("路线已保存为个人轨迹");
+    await refreshAfterWrite("路线已保存为个人轨迹");
   } catch (error) {
     showToast(error.message, true);
+  } finally {
+    if (state.route.saving === result) state.route.saving = null;
+    if (state.route.result === result) elements.routeSaveButton.disabled = false;
   }
 }
 
@@ -4051,21 +4062,28 @@ function renderSearchSuggestions(results) {
 }
 
 async function refreshData(query = state.searchQuery) {
-  const [places, tracks, status, search, collections] = await Promise.all([
-    api("/places.geojson"),
-    api("/tracks.geojson"),
-    api("/status"),
-    query ? unifiedSearch(query, 30).then((results) => ({ results })) : Promise.resolve({ results: [] }),
-    api("/collections")
-  ]);
+  const id = ++state.refreshId;
+  const intent = state.searchIntent;
+  let data;
+  try {
+    data = await Promise.all([
+      api("/places.geojson"),
+      api("/tracks.geojson"),
+      api("/status"),
+      query ? unifiedSearch(query, 30) : Promise.resolve([]),
+      api("/collections")
+    ]);
+  } catch (error) {
+    if (id !== state.refreshId) return false;
+    throw error;
+  }
+  if (id !== state.refreshId) return false;
+  const [places, tracks, status, search, collections] = data;
   state.places = places;
   state.tracks = tracks;
   state.collections = collections;
-  state.searchResults = search.results || [];
-  if (!query) {
-    state.resultMode = null;
-    state.resultLabel = "";
-  }
+  const currentSearch = intent === state.searchIntent && query === state.searchQuery;
+  if (currentSearch && !state.resultMode) state.searchResults = search;
   updateStatus(status);
   renderCollectionControls();
   updateListCaption();
@@ -4076,6 +4094,60 @@ async function refreshData(query = state.searchQuery) {
   if (tracksSource) tracksSource.setData(tracks);
   updateSearchMap();
   renderPersonalList();
+  elements.refreshWarning.hidden = true;
+  return currentSearch;
+}
+
+async function refreshAfterWrite(message) {
+  showToast(message);
+  try {
+    return await refreshData();
+  } catch (error) {
+    elements.refreshMessage.textContent = `${message}。列表刷新失败，请勿重复提交。\n${error.message}`;
+    elements.refreshWarning.hidden = false;
+    return false;
+  }
+}
+
+async function retryPersonalRefresh() {
+  elements.retryRefresh.disabled = true;
+  try {
+    if (await refreshData()) showToast("列表已刷新");
+  } catch (error) {
+    showToast(`刷新失败，已保存的数据不受影响。${error.message}`, true);
+  } finally {
+    elements.retryRefresh.disabled = false;
+  }
+}
+
+function newOperationId() {
+  // getRandomValues is available on plain HTTP LAN origins too.
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  return Array.from(bytes, (value) => value.toString(16).padStart(2, "0")).join("");
+}
+
+async function importGpx() {
+  const file = elements.gpxInput.files[0];
+  if (!file || elements.importGpxButton.disabled) return;
+  elements.importGpxButton.disabled = true;
+  const fingerprint = JSON.stringify([file.name, file.size, file.lastModified]);
+  if (state.importAttempt?.fingerprint !== fingerprint) {
+    state.importAttempt = { fingerprint, id: newOperationId() };
+  }
+  try {
+    const form = new FormData();
+    form.append("file", file);
+    const result = await api("/imports/gpx", {
+      method: "POST", body: form, headers: { "Idempotency-Key": state.importAttempt.id }
+    });
+    state.importAttempt = null;
+    await refreshAfterWrite(`已导入 ${result.count} 条轨迹`);
+  } catch (error) {
+    showToast(error.message, true);
+  } finally {
+    elements.gpxInput.value = "";
+    elements.importGpxButton.disabled = false;
+  }
 }
 
 function updateSearchMap() {
@@ -4305,8 +4377,7 @@ function showPlacePopup(feature, lngLat) {
     try {
       await api(`/places/${encodeURIComponent(props.id)}`, { method: "DELETE" });
       popup.remove();
-      await refreshData();
-      showToast("点位已删除");
+      await refreshAfterWrite("点位已删除");
     } catch (error) {
       showToast(error.message, true);
     }
@@ -4351,8 +4422,7 @@ async function saveTrack(event) {
     });
     elements.trackDialog.close();
     closeMapFeatureDetail();
-    await refreshData();
-    showToast("轨迹已更新");
+    await refreshAfterWrite("轨迹已更新");
   } catch (error) {
     showToast(error.message, true);
   }
@@ -4361,6 +4431,8 @@ async function saveTrack(event) {
 function openPlaceDialog(featureOrCoordinate, options = {}) {
   const isFeature = featureOrCoordinate?.type === "Feature";
   const isEdit = isFeature && !options.copyAsNew;
+  state.placeSession = { saving: false, createId: isEdit ? null : newOperationId() };
+  elements.placeForm.querySelector('[type="submit"]').disabled = false;
   const props = isFeature ? featureOrCoordinate.properties : {};
   const coordinates = isFeature ? featureOrCoordinate.geometry.coordinates : featureOrCoordinate;
   elements.placeDialogTitle.textContent = isEdit ? "编辑点位" : options.copyAsNew ? "保存参考地点" : "添加点位";
@@ -4383,6 +4455,9 @@ function openPlaceDialog(featureOrCoordinate, options = {}) {
 
 async function savePlace(event) {
   event.preventDefault();
+  const session = state.placeSession;
+  if (!session || session.saving) return;
+  const selected = state.selectedMapFeature;
   const id = elements.placeId.value;
   const reopenDetail = id && state.selectedMapFeature?.kind === "personal"
     && String(state.selectedMapFeature.feature.properties.id) === String(id);
@@ -4399,23 +4474,37 @@ async function savePlace(event) {
     latitude: Number(elements.latitude.value)
   };
   if (id) payload.version = Number(elements.placeVersion.value);
+  else payload.id = session.createId;
+  const submit = elements.placeForm.querySelector('[type="submit"]');
+  session.saving = true;
+  submit.disabled = true;
   try {
     await api(id ? `/places/${encodeURIComponent(id)}` : "/places", {
       method: id ? "PUT" : "POST",
       body: JSON.stringify(payload)
     });
+    if (state.placeSession !== session) {
+      await refreshAfterWrite(id ? "点位已更新" : "点位已保存");
+      return;
+    }
     elements.placeDialog.close();
     setMode(null);
-    await refreshData();
+    const refreshed = await refreshAfterWrite(id ? "点位已更新" : "点位已保存");
+    if (!refreshed || state.placeSession !== session || state.selectedMapFeature !== selected) return;
     if (reopenDetail) {
       const updatedFeature = findFeature("place", id);
       if (updatedFeature) await showPersonalPlaceDetail(updatedFeature);
     } else if (state.selectedMapFeature?.kind === "base") {
       closeMapFeatureDetail();
     }
-    showToast(id ? "点位已更新" : "点位已保存");
   } catch (error) {
     showToast(error.message, true);
+  } finally {
+    if (state.placeSession === session) {
+      session.saving = false;
+      submit.disabled = false;
+      if (!elements.placeDialog.open) state.placeSession = null;
+    }
   }
 }
 
@@ -4432,9 +4521,8 @@ async function saveCollection(event) {
       method: id ? "PUT" : "POST",
       body: JSON.stringify(payload)
     });
-    await refreshData();
     resetCollectionForm();
-    showToast(id ? "集合已更新" : "集合已创建");
+    await refreshAfterWrite(id ? "集合已更新" : "集合已创建");
   } catch (error) {
     showToast(error.message, true);
   }
@@ -4457,9 +4545,8 @@ async function handleCollectionManagerClick(event) {
     if (!window.confirm(`删除集合“${collection.name}”？点位本身不会删除。`)) return;
     try {
       await api(`/collections/${encodeURIComponent(collection.id)}`, { method: "DELETE" });
-      await refreshData();
       resetCollectionForm();
-      showToast("集合已删除");
+      await refreshAfterWrite("集合已删除");
     } catch (error) {
       showToast(error.message, true);
     }
@@ -4841,25 +4928,31 @@ function wireUi() {
 
   elements.searchForm.addEventListener("submit", async (event) => {
     event.preventDefault();
+    state.searchIntent += 1;
     state.searchQuery = elements.searchInput.value.trim();
     state.resultMode = null;
     state.resultLabel = "";
     closeSearchSuggestions();
     try {
-      await refreshData();
-      document.querySelector('[data-tab="personal"]').click();
+      if (await refreshData()) document.querySelector('[data-tab="personal"]').click();
     } catch (error) {
       showToast(error.message, true);
     }
   });
 
-  elements.searchInput.addEventListener("input", scheduleSearchSuggestions);
+  elements.searchInput.addEventListener("input", () => {
+    state.searchIntent += 1;
+    scheduleSearchSuggestions();
+  });
   elements.searchSuggestions.addEventListener("click", (event) => {
     const button = event.target.closest("[data-suggestion-id]");
     if (!button) return;
+    state.searchIntent += 1;
+    closeSearchSuggestions();
     state.searchQuery = elements.searchInput.value.trim();
     state.resultMode = null;
     state.searchResults = state.suggestionResults;
+    updateListCaption();
     updateSearchMap();
     renderPersonalList();
     showSearchResult(button.dataset.suggestionId);
@@ -4867,6 +4960,7 @@ function wireUi() {
 
   elements.searchInput.addEventListener("search", async () => {
     if (elements.searchInput.value) return;
+    state.searchIntent += 1;
     closeSearchSuggestions();
     state.searchQuery = "";
     state.resultMode = null;
@@ -4918,11 +5012,15 @@ function wireUi() {
 
   document.querySelectorAll("[data-dialog-close]").forEach((button) => {
     button.addEventListener("click", () => {
+      state.placeSession = null;
       elements.placeDialog.close();
       setMode(null);
     });
   });
-  elements.placeDialog.addEventListener("cancel", () => setMode(null));
+  elements.placeDialog.addEventListener("cancel", () => {
+    state.placeSession = null;
+    setMode(null);
+  });
   elements.placeForm.addEventListener("submit", savePlace);
   elements.trackForm.addEventListener("submit", saveTrack);
   document.querySelectorAll("[data-track-close]").forEach((button) => button.addEventListener("click", () => elements.trackDialog.close()));
@@ -4971,21 +5069,8 @@ function wireUi() {
     }
   });
 
-  elements.gpxInput.addEventListener("change", async () => {
-    const file = elements.gpxInput.files[0];
-    if (!file) return;
-    const form = new FormData();
-    form.append("file", file);
-    try {
-      const result = await api("/imports/gpx", { method: "POST", body: form });
-      await refreshData();
-      showToast(`已导入 ${result.count} 条轨迹`);
-    } catch (error) {
-      showToast(error.message, true);
-    } finally {
-      elements.gpxInput.value = "";
-    }
-  });
+  elements.gpxInput.addEventListener("change", importGpx);
+  elements.retryRefresh.addEventListener("click", retryPersonalRefresh);
 
   elements.photoInput.addEventListener("change", async () => {
     const file = elements.photoInput.files[0];

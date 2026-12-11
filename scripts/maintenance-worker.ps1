@@ -43,7 +43,7 @@ function Set-ObjectProperty {
 function Write-WorkerState {
   param([string]$Status = "running", [string]$CurrentJobId = "")
   Write-JsonFile -Path $workerPath -Value ([ordered]@{
-    schemaVersion = 2
+    schemaVersion = 3
     status = $Status
     pid = $PID
     heartbeatAt = [DateTimeOffset]::Now.ToString("o")
@@ -61,9 +61,24 @@ function Get-ActiveJobs {
   $jobs = @()
   foreach ($path in Get-ChildItem -LiteralPath $jobsRoot -Filter "*.json" -File -ErrorAction SilentlyContinue) {
     $job = Read-JsonFile -Path $path.FullName
-    if ($job -and $job.resourceId -eq $ResourceId -and $job.status -in @("queued", "running")) { $jobs += $job }
+    if ($job -and $job.resourceId -eq $ResourceId -and $job.status -in @("queued", "running")) {
+      if ($job.status -eq "queued" -and (Test-JobCancellation $path.FullName $job)) { continue }
+      $jobs += $job
+    }
   }
   return @($jobs)
+}
+
+function Test-JobCancellation([string]$Path, [object]$Job) {
+  return ($Job -and $Job.cancelRequested) -or (Test-Path -LiteralPath ([IO.Path]::ChangeExtension($Path, '.cancel')) -PathType Leaf)
+}
+
+function Complete-QueuedCancellation([string]$Path, [object]$Job) {
+  $Job.status = 'cancelled'
+  $Job.message = '任务已取消'
+  $Job.cancelRequested = $false
+  $Job.finishedAt = [DateTimeOffset]::Now.ToString('o')
+  Write-JsonFile -Path $Path -Value $Job
 }
 
 function Restore-InterruptedJobs {
@@ -71,6 +86,10 @@ function Restore-InterruptedJobs {
     $job = Read-JsonFile -Path $path.FullName
     if (-not $job -or $job.status -ne "running") { continue }
     Stop-JobCandidates -JobId ([string]$job.id)
+    if (Test-JobCancellation $path.FullName $job) {
+      Complete-QueuedCancellation $path.FullName $job
+      continue
+    }
     if ($job.operation -eq "shared-capabilities") {
       Set-ObjectProperty -Value $job -Name "status" -PropertyValue "failed"
       Set-ObjectProperty -Value $job -Name "message" -PropertyValue "后台候选构建被系统中断；当前地图未切换，请检查后手动重试"
@@ -302,6 +321,13 @@ function Get-JobCommand {
 
 function Invoke-MaintenanceJob {
   param([IO.FileInfo]$JobFile, [object]$Job)
+  # Selection can be stale by the time this worker claims a queued job.
+  $Job = Read-JsonFile -Path $JobFile.FullName
+  if (-not $Job -or $Job.status -ne 'queued') { return }
+  if (Test-JobCancellation $JobFile.FullName $Job) {
+    Complete-QueuedCancellation $JobFile.FullName $Job
+    return
+  }
   $jobId = [string]$Job.id
   $logPath = Join-Path $logsRoot "$jobId.log"
   $errorPath = Join-Path $logsRoot "$jobId.error.log"
@@ -339,10 +365,15 @@ function Invoke-MaintenanceJob {
       PassThru = $true
     }
     if ($isWindowsHost) { $processStart.WindowStyle = "Hidden" }
+    $latestJob = Read-JsonFile -Path $JobFile.FullName
+    if (-not $latestJob -or $latestJob.status -ne 'running' -or (Test-JobCancellation $JobFile.FullName $latestJob)) {
+      $cancelled = $true
+      throw "任务已由用户取消"
+    }
     $process = Start-Process @processStart
     while (-not $process.HasExited) {
       $latestJob = Read-JsonFile -Path $JobFile.FullName
-      if ($latestJob -and $latestJob.cancelRequested) {
+      if (Test-JobCancellation $JobFile.FullName $latestJob) {
         $cancelled = $true
         Stop-ProcessTree -ProcessId $process.Id
         Stop-JobCandidates -JobId $jobId
@@ -410,6 +441,10 @@ function Invoke-MaintenanceJob {
     }
     Remove-Item -LiteralPath $invocationPath -Force -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $resultPath -Force -ErrorAction SilentlyContinue
+    if ($Job.status -eq 'queued' -and (Test-JobCancellation $JobFile.FullName $Job)) {
+      $Job.status = 'cancelled'
+      $Job.message = '任务已取消'
+    }
     if ($Job.status -ne "queued") { Set-ObjectProperty -Value $Job -Name "finishedAt" -PropertyValue ([DateTimeOffset]::Now.ToString("o")) }
     Set-ObjectProperty -Value $Job -Name "cancelRequested" -PropertyValue $false
     if ($Job.status -in @("failed", "cancelled")) { Remove-RegionStaging -Job $Job }
@@ -426,12 +461,14 @@ function Remove-ExpiredHistory {
     Where-Object { $_.Job -and $_.Job.status -in @("succeeded", "failed", "cancelled") } |
     Sort-Object { [string]$_.Job.finishedAt } -Descending
   foreach ($entry in @($completed | Select-Object -Skip 200)) {
+    Remove-Item -LiteralPath ([IO.Path]::ChangeExtension($entry.File.FullName, '.cancel')) -Force -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $entry.File.FullName -Force -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath (Join-Path $logsRoot "$($entry.Job.id).log"), (Join-Path $logsRoot "$($entry.Job.id).error.log") -Force -ErrorAction SilentlyContinue
   }
   foreach ($entry in @($completed | Select-Object -First 200)) {
     if (-not $entry.Job.finishedAt) { continue }
     if ([DateTimeOffset]::Parse([string]$entry.Job.finishedAt) -ge $cutoff) { continue }
+    Remove-Item -LiteralPath ([IO.Path]::ChangeExtension($entry.File.FullName, '.cancel')) -Force -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $entry.File.FullName -Force -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath (Join-Path $logsRoot "$($entry.Job.id).log"), (Join-Path $logsRoot "$($entry.Job.id).error.log") -Force -ErrorAction SilentlyContinue
   }
@@ -456,7 +493,7 @@ try {
     $nextJob = Get-ChildItem -LiteralPath $jobsRoot -Filter "*.json" -File -ErrorAction SilentlyContinue |
       ForEach-Object { [pscustomobject]@{ File = $_; Job = (Read-JsonFile -Path $_.FullName) } } |
       Where-Object { $_.Job -and $_.Job.status -eq "queued" } |
-      Where-Object { -not $_.Job.nextAttemptAt -or [DateTimeOffset]::Parse([string]$_.Job.nextAttemptAt) -le [DateTimeOffset]::Now } |
+      Where-Object { (Test-JobCancellation $_.File.FullName $_.Job) -or -not $_.Job.nextAttemptAt -or [DateTimeOffset]::Parse([string]$_.Job.nextAttemptAt) -le [DateTimeOffset]::Now } |
       Sort-Object @{ Expression = { if ($_.Job.priority) { [int]$_.Job.priority } else { 100 } } }, @{ Expression = { [string]$_.Job.requestedAt } } |
       Select-Object -First 1
     if ($nextJob) { Invoke-MaintenanceJob -JobFile $nextJob.File -Job $nextJob.Job }
