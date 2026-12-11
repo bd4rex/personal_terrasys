@@ -31,7 +31,7 @@ function loadFunctions(context, names) {
   vm.runInContext(names.map(appFunction).join("\n"), context);
 }
 
-async function liveFixture() {
+async function liveFixture(styleLoaded = true) {
   let now = 1_000_000;
   let bounds = [0, 0, 1, 1];
   let catalog = { layers: [] };
@@ -43,7 +43,7 @@ async function liveFixture() {
   const map = {
     on: noop,
     hasImage: () => true,
-    isStyleLoaded: () => true,
+    isStyleLoaded: () => styleLoaded,
     getBounds: () => ({ getWest: () => bounds[0], getSouth: () => bounds[1], getEast: () => bounds[2], getNorth: () => bounds[3] }),
     getSource: (id) => sources.get(id),
     addSource: (id, spec) => sources.set(id, { data: spec.data, writes: 0, setData(data) { this.data = data; this.writes += 1; } }),
@@ -79,6 +79,7 @@ async function liveFixture() {
     advance: (milliseconds) => { now += milliseconds; },
     viewport: (value) => { bounds = value; },
     configure: (value) => { catalog = value; },
+    styleLoaded: (value) => { styleLoaded = value; },
     resetStyle: () => { sources.clear(); layers.clear(); }
   };
 }
@@ -155,6 +156,24 @@ test("style reload reuses in-flight work and restores cached layer data", async 
   fixture.live.ensureLayers();
   assert.equal(fixture.sources.get("live-aircraft-source").data.features[0].id, "restored");
   assert.equal(fixture.layers.get("live-aircraft").layout.visibility, "visible");
+});
+
+test("style readiness mounts cached overlays while base sources are still loading", async () => {
+  const fixture = await liveFixture(false);
+  fixture.live.setVisible("earthquakes", true);
+  fixture.requests[0].resolve(collection("received-before-style"));
+  await flush();
+  assert.equal(fixture.sources.size, 0, "do not mount before style readiness");
+  fixture.live.ensureLayers(true);
+  assert.equal(fixture.map.isStyleLoaded(), false, "base sources still have pending tiles");
+  assert.equal(fixture.sources.get("live-earthquakes-source").data.features[0].id, "received-before-style");
+  assert.equal(fixture.layers.get("live-earthquakes").layout.visibility, "visible");
+  fixture.resetStyle();
+  fixture.live.ensureLayers();
+  assert.equal(fixture.sources.size, 0);
+  fixture.live.ensureLayers(true);
+  assert.equal(fixture.sources.get("live-earthquakes-source").data.features[0].id, "received-before-style");
+  assert.equal(fixture.requests.length, 1, "style mounting must not duplicate the data request");
 });
 
 test("closing a live layer cancels requests and viewport refresh, including late success", async () => {

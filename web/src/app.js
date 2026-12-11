@@ -5083,7 +5083,7 @@ function wireMap() {
   const map = state.map;
   map.on("style.load", async () => {
     addPersonalLayers();
-    state.liveLayers?.ensureLayers();
+    state.liveLayers?.ensureLayers(true);
     state.liveLayers?.refreshVisible(true);
     syncMapPackLayerVisibilityForViewport();
     if (state.selectedMapFeature) setSelectedFeatureMarker(state.selectedMapFeature.coordinate);
