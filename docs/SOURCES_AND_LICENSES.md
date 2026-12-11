@@ -114,7 +114,7 @@ Additional overlays are requested only after the user enables them, cropped to t
 - [NASA EONET](https://eonet.gsfc.nasa.gov/docs/v3): curated open wildfire events with EONET and upstream event links. This is not a pixel-level FIRMS hotspot feed.
 - [GDACS API](https://www.gdacs.org/gdacsapi/): flood, volcano, drought, wildfire, and tropical-cyclone notices with GDACS attribution and report links; not a replacement for local official alerts.
 - [ADSB.lol](https://www.adsb.lol/): crowdsourced ADS-B aircraft positions under ODbL; incomplete coverage and not for aviation safety decisions.
-- [Norwegian Coastal Administration open AIS](https://www.kystverket.no/en/sea-transport-and-ports/ais/access-to-ais-data/): Norway-region TCP AIS under NLOD and subject to geographic/vessel disclosure limits; not for navigation decisions.
+- [Norwegian Coastal Administration open AIS](https://www.kystverket.no/en/sea-transport-and-ports/ais/access-to-ais-data/): Norway-region TCP AIS and the official [Kystdatahuset HTTPS snapshot](https://kystdatahuset.kystverket.no/ws/swagger/index.html), under NLOD and subject to geographic/vessel disclosure limits; not for navigation decisions.
 - [NOAA NDBC](https://www.ndbc.noaa.gov/): latest ocean buoy and coastal-station observations; US public data.
 
 ## Kiwix, Wikipedia, and Wikivoyage ZIM

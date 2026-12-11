@@ -16,6 +16,8 @@ from urllib.request import Request, urlopen
 
 
 USER_AGENT = "TerraSys/1.1 (+local personal GIS)"
+AIS_HTTPS_URL = "https://kystdatahuset.kystverket.no/ws/api/ais/realtime/geojson"
+AIS_HTTPS_DOCS = "https://kystdatahuset.kystverket.no/ws/swagger/index.html"
 
 LIVE_LAYER_CATALOG: tuple[dict[str, Any], ...] = (
     {"id": "earthquakes", "label": "地震", "description": "近 7 日全球自动地震目录", "priority": "P0", "source": "USGS", "sourceUrl": "https://earthquake.usgs.gov/earthquakes/feed/v1.0/geojson.php", "refreshSeconds": 60, "minRefreshSeconds": 30, "maxRefreshSeconds": 3600, "license": "US public domain", "coverage": "全球", "dataLatency": "通常数分钟", "decisionUse": "态势参考"},
@@ -459,6 +461,10 @@ class LiveLayerService:
         self.settings_path = Path(os.environ.get("LIVE_LAYER_SETTINGS_PATH", "/data/maintenance/live-layer-settings.json"))
         self._settings_lock = threading.Lock()
         self._metrics_lock = threading.Lock()
+        self.ais_transport = os.environ.get("AIS_TRANSPORT", "tcp").strip().lower()
+        if self.ais_transport not in {"tcp", "https"}:
+            raise ValueError("AIS_TRANSPORT must be tcp or https")
+        self._ais_https_snapshot: dict[str, Any] = {}
         self._metrics: dict[str, dict[str, Any]] = {
             item["id"]: {
                 "id": item["id"],
@@ -513,6 +519,15 @@ class LiveLayerService:
         overrides = settings.get("layers", {})
         for definition in LIVE_LAYER_CATALOG:
             item = dict(definition)
+            if item["id"] == "vessels" and self.ais_transport == "https":
+                item.update({
+                    "description": "挪威沿岸官方 AIS HTTPS 快照",
+                    "source": "Norwegian Coastal Administration HTTPS",
+                    "sourceUrl": AIS_HTTPS_DOCS,
+                    "refreshSeconds": 60,
+                    "minRefreshSeconds": 60,
+                    "dataLatency": "最近 10 分钟船位；共享缓存 60 秒",
+                })
             override = overrides.get(item["id"], {}) if isinstance(overrides, dict) else {}
             default_refresh = int(item["refreshSeconds"])
             refresh_seconds = integer(override.get("refreshSeconds")) if isinstance(override, dict) else None
@@ -533,7 +548,7 @@ class LiveLayerService:
         }
 
     def update_setting(self, layer_id: str, *, enabled: bool | None = None, refresh_seconds: int | None = None) -> dict[str, Any]:
-        definition = next((item for item in LIVE_LAYER_CATALOG if item["id"] == layer_id), None)
+        definition = next((item for item in self.catalog()["layers"] if item["id"] == layer_id), None)
         if definition is None:
             raise KeyError(layer_id)
         if enabled is None and refresh_seconds is None:
@@ -558,33 +573,111 @@ class LiveLayerService:
     def vessels(self, bounds: tuple[float, float, float, float], limit: int) -> dict[str, Any]:
         with self._settings_lock:
             override = self._read_settings_unlocked().get("layers", {}).get("vessels", {})
-            if not self.ais.enabled or (isinstance(override, dict) and not override.get("enabled", True)):
+            if (self.ais_transport == "tcp" and not self.ais.enabled) or (isinstance(override, dict) and not override.get("enabled", True)):
                 return feature_collection([], source="open-ais-norway", status="disabled")
             refresh = integer(override.get("refreshSeconds")) if isinstance(override, dict) else None
-            self.ais.start(lease_seconds=max(30, min(600, (refresh or 8) * 2)))
+            if self.ais_transport == "tcp":
+                self.ais.start(lease_seconds=max(30, min(600, (refresh or 8) * 2)))
+        if self.ais_transport == "https":
+            positions, fetched_at = self.cache.get("ais-norway-https", 60, self._load_https_vessels)
+            with self._metrics_lock:
+                self._ais_https_snapshot = {
+                    "fetchedAt": fetched_at,
+                    "receivedCount": len(positions),
+                    "lastMessageAt": positions[0]["properties"]["observedAt"] if positions else None,
+                }
+            visible = [item for item in positions if point_in_bounds(*item["geometry"]["coordinates"], bounds)]
+            return feature_collection(
+                visible[:limit], source="open-ais-norway-https", fetched_at=fetched_at,
+                transport="https", coverage="Norway, Svalbard and Jan Mayen region",
+                availablePositions=len(positions), cacheSeconds=60,
+            )
         return self.ais.features(bounds, limit)
+
+    def _load_https_vessels(self) -> list[dict[str, Any]]:
+        payload = json_request(AIS_HTTPS_URL, timeout=30)
+        if not isinstance(payload, dict) or payload.get("type") != "FeatureCollection" or not isinstance(payload.get("features"), list):
+            raise ValueError("AIS HTTPS source returned an invalid feature collection")
+        now = utc_now()
+        positions: dict[int, dict[str, Any]] = {}
+        for item in payload["features"]:
+            if not isinstance(item, dict):
+                continue
+            geometry, properties = item.get("geometry"), item.get("properties")
+            if not isinstance(geometry, dict) or not isinstance(properties, dict):
+                continue
+            coordinates = geometry.get("coordinates")
+            if geometry.get("type") == "LineString" and isinstance(coordinates, list) and coordinates:
+                # Kystdatahuset returns chronological tracks; the endpoint is the latest position.
+                coordinates = coordinates[-1]
+            elif geometry.get("type") != "Point":
+                continue
+            if not isinstance(coordinates, list) or len(coordinates) < 2:
+                continue
+            longitude, latitude = number(coordinates[0]), number(coordinates[1])
+            mmsi = integer(properties.get("mmsi"))
+            if longitude is None or latitude is None or abs(longitude) > 180 or abs(latitude) > 90 or mmsi is None or not 100_000_000 <= mmsi <= 999_999_999:
+                continue
+            try:
+                observed = datetime.fromisoformat(str(properties.get("date_time_utc", "")).replace("Z", "+00:00"))
+                observed = observed.replace(tzinfo=UTC) if observed.tzinfo is None else observed.astimezone(UTC)
+            except (ValueError, TypeError):
+                continue
+            if not -300 <= (now - observed).total_seconds() <= 20 * 60:
+                continue
+            speed, course, heading = number(properties.get("speed")), number(properties.get("cog")), number(properties.get("true_heading"))
+            speed = speed if speed is not None and 0 <= speed < 102.3 else None
+            course = course if course is not None and 0 <= course < 360 else None
+            heading = heading if heading is not None and 0 <= heading < 360 else None
+            name = clean_text(properties.get("ship_name")) or f"MMSI {mmsi}"
+            feature = normalized_feature(
+                identifier=f"ais-{mmsi}", longitude=longitude, latitude=latitude,
+                kind="vessel", title=name,
+                subtitle=(f"{speed:.1f} kn · " if speed is not None else "") + f"MMSI {mmsi}",
+                observed_at=iso_utc(observed), source_label="Norwegian Coastal Administration open AIS (HTTPS)",
+                source_url=AIS_HTTPS_DOCS, license_label="Norwegian Licence for Open Government Data (NLOD)",
+                detail="挪威官方开放 AIS 最近船位；共享缓存 60 秒，公开船舶范围受限。",
+                properties={
+                    "mmsi": mmsi, "name": name, "speedKnots": speed, "course": course, "heading": heading,
+                    "shipType": integer(properties.get("ship_type")), "navigationStatus": integer(properties.get("status")),
+                },
+            )
+            previous = positions.get(mmsi)
+            if previous is None or feature["properties"]["observedAt"] > previous["properties"]["observedAt"]:
+                positions[mmsi] = feature
+        return sorted(positions.values(), key=lambda item: item["properties"]["observedAt"], reverse=True)
 
     def runtime_status(self) -> dict[str, Any]:
         with self._metrics_lock:
             layers = [dict(self._metrics[item["id"]]) for item in LIVE_LAYER_CATALOG]
+            https_snapshot = dict(self._ais_https_snapshot)
         vessel = next(item for item in layers if item["id"] == "vessels")
-        vessel_enabled = self.ais.enabled and next(item for item in self.catalog()["layers"] if item["id"] == "vessels")["enabled"]
-        vessel["stream"] = {
-            "enabled": vessel_enabled,
-            "connected": self.ais.connected,
-            "receivedCount": self.ais.received_count,
-            "lastMessageAt": self.ais.last_message_at,
-            "lastError": self.ais.last_error,
-            "host": self.ais.host,
-            "port": self.ais.port,
-        }
-        demanded = monotonic() < self.ais._demand_until and not self.ais._stop.is_set()
-        vessel["status"] = (
-            "disabled" if not vessel_enabled else "ready" if self.ais.connected else
-            ("unavailable" if self.ais.last_error else "connecting") if demanded else "idle"
-        )
-        vessel["lastSuccessAt"] = self.ais.last_message_at or vessel["lastSuccessAt"]
-        vessel["lastError"] = self.ais.last_error if vessel["status"] == "unavailable" else None
+        vessel_enabled = (self.ais_transport == "https" or self.ais.enabled) and next(item for item in self.catalog()["layers"] if item["id"] == "vessels")["enabled"]
+        if self.ais_transport == "https":
+            if not vessel_enabled:
+                vessel.update(status="disabled", lastError=None)
+            elif vessel["status"] == "ready" and https_snapshot.get("fetchedAt"):
+                fetched = datetime.fromisoformat(https_snapshot["fetchedAt"].replace("Z", "+00:00"))
+                if (utc_now() - fetched).total_seconds() > 120:
+                    vessel["status"] = "idle"
+            vessel["stream"] = {
+                "transport": "https", "url": AIS_HTTPS_URL, "enabled": vessel_enabled,
+                "connected": False, "lastError": vessel["lastError"], **https_snapshot,
+            }
+        else:
+            vessel["stream"] = {
+                "transport": "tcp", "enabled": vessel_enabled,
+                "connected": self.ais.connected, "receivedCount": self.ais.received_count,
+                "lastMessageAt": self.ais.last_message_at, "lastError": self.ais.last_error,
+                "host": self.ais.host, "port": self.ais.port,
+            }
+            demanded = monotonic() < self.ais._demand_until and not self.ais._stop.is_set()
+            vessel["status"] = (
+                "disabled" if not vessel_enabled else "ready" if self.ais.connected else
+                ("unavailable" if self.ais.last_error else "connecting") if demanded else "idle"
+            )
+            vessel["lastSuccessAt"] = self.ais.last_message_at or vessel["lastSuccessAt"]
+            vessel["lastError"] = self.ais.last_error if vessel["status"] == "unavailable" else None
         return {
             "schemaVersion": 1,
             "generatedAt": iso_utc(),

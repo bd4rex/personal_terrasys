@@ -210,12 +210,14 @@ function renderSources() {
 function renderRail() {
   const vessel = runtimeFor("vessels");
   const stream = vessel.stream || {};
-  $("#aisState").textContent = stream.connected ? "已连接" : stream.enabled === false ? "已关闭" : stream.lastError ? "重连中" : "连接中";
+  const https = stream.transport === "https";
+  const endpoint = https ? stream.url || "--" : `${stream.host || "--"}:${stream.port || "--"}`;
+  $("#aisState").textContent = stream.enabled === false ? "已关闭" : statusLabel(vessel.status || "idle");
   $("#aisDetails").innerHTML = `
-    <div><span>TCP 状态</span><strong>${stream.connected ? "已连接" : "未连接"}</strong></div>
-    <div><span>累计报文</span><strong>${formatCount(stream.receivedCount)}</strong></div>
-    <div><span>最近报文</span><strong title="${escapeHtml(formatTime(stream.lastMessageAt))}">${escapeHtml(formatTime(stream.lastMessageAt, "等待数据"))}</strong></div>
-    <div><span>开放端点</span><strong title="${escapeHtml(`${stream.host || "--"}:${stream.port || "--"}`)}">${escapeHtml(`${stream.host || "--"}:${stream.port || "--"}`)}</strong></div>`;
+    <div><span>数据方式</span><strong>${https ? "HTTPS 快照 · 60 秒缓存" : "TCP 实时流"}</strong></div>
+    <div><span>${https ? "快照船位" : "累计报文"}</span><strong>${formatCount(stream.receivedCount)}</strong></div>
+    <div><span>最近船位</span><strong title="${escapeHtml(formatTime(stream.lastMessageAt))}">${escapeHtml(formatTime(stream.lastMessageAt, "等待数据"))}</strong></div>
+    <div><span>开放端点</span><strong title="${escapeHtml(endpoint)}">${escapeHtml(https ? "Kystdatahuset 官方接口" : endpoint)}</strong></div>`;
   $("#testCount").textContent = `${state.testEvents.length} 项`;
   $("#testEvents").innerHTML = state.testEvents.length ? state.testEvents.slice(0, 10).map((event) => `
     <div class="test-event"><i class="${escapeHtml(event.status)}"></i><span><strong>${escapeHtml(event.label)}</strong><small>${escapeHtml(event.detail)}</small></span><time>${escapeHtml(new Date(event.checkedAt).toLocaleTimeString("zh-CN", { hour12: false }))}</time></div>`).join("") : '<div class="event-empty">尚未在本页面发起连接测试</div>';

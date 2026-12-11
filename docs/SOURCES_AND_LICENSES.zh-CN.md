@@ -105,7 +105,7 @@
 - [NASA EONET](https://eonet.gsfc.nasa.gov/docs/v3)：开放山火事件；保留 EONET 与原事件源链接。它不是 FIRMS 逐像元火点。
 - [GDACS API](https://www.gdacs.org/gdacsapi/)：洪水、火山、干旱、山火与热带气旋通报；保留 GDACS 署名和原报告链接，不能替代当地正式预警。
 - [ADSB.lol](https://www.adsb.lol/)：众包 ADS-B 飞机位置，数据按 ODbL 署名；覆盖不完整，不用于航空安全决策。
-- [Norwegian Coastal Administration open AIS](https://www.kystverket.no/en/sea-transport-and-ports/ais/access-to-ais-data/)：挪威区域 AIS TCP 流，按 NLOD 署名并受船型/尺寸与地理公开范围限制；不用于航行安全决策。
+- [Norwegian Coastal Administration open AIS](https://www.kystverket.no/en/sea-transport-and-ports/ais/access-to-ais-data/)：挪威区域 AIS TCP 流与官方 [Kystdatahuset HTTPS 快照](https://kystdatahuset.kystverket.no/ws/swagger/index.html)，按 NLOD 署名并受船型/尺寸与地理公开范围限制；不用于航行安全决策。
 - [NOAA NDBC](https://www.ndbc.noaa.gov/)：海洋浮标与沿岸站最新观测；美国政府公共数据。
 
 需要账号或密钥、尚未接入的候选源及官方调用限制见 [需要密钥的数据源决策目录](KEYED_DATA_SOURCES.zh-CN.md)。

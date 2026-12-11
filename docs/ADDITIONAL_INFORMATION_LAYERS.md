@@ -27,7 +27,7 @@ Every adapter returns a GeoJSON `FeatureCollection`. Collection metadata include
 | `/live/air-quality` | Open-Meteo/CAMS viewport samples | 15 minutes |
 | `/live/floods` | Open-Meteo/GloFAS discharge samples | 6 hours |
 | `/live/aircraft` | ADSB.lol aircraft | 5–8 seconds |
-| `/live/vessels` | Norwegian Coastal Administration open AIS | on-demand receiver; 8-second browser refresh |
+| `/live/vessels` | Norwegian Coastal Administration open AIS | TCP: on-demand / 8 seconds; HTTPS: shared 60-second snapshot |
 | `/live/ocean-buoys` | NOAA NDBC latest observations | 10 minutes |
 | `/live/cyclones` | GDACS tropical cyclones | 5 minutes |
 
@@ -44,6 +44,10 @@ Every adapter returns a GeoJSON `FeatureCollection`. Collection metadata include
 ## AIS configuration
 
 The default no-registration stream is `153.44.253.27:5631`. The same receiver can point at user-owned AIS hardware with `AIS_TCP_ENABLED`, `AIS_TCP_HOST`, and `AIS_TCP_PORT`. `LIVE_LAYER_SETTINGS_PATH` controls the management-setting file. Positions expire after 15 minutes. Coverage and public-disclosure limits are those of the Norwegian open AIS service.
+
+When that TCP port is unreachable, set `AIS_TRANSPORT=https` in `services/.env` and recreate the API through the normal start command. This selects Kystverket's official [Kystdatahuset realtime GeoJSON API](https://kystdatahuset.kystverket.no/ws/swagger/index.html), without registration or keys. `AIS_TRANSPORT=tcp` retains the original receiver. `AIS_TCP_ENABLED` controls only the TCP receiver; the management-console enable switch controls both transports.
+
+HTTPS requests share one 60-second cache across viewports and clients. The adapter converts each chronological track's final coordinate to a vessel point, preserves the provider's UTC observation time and attribution, rejects invalid/empty geometry and observations older than 20 minutes, and applies viewport bounds before the result limit. The console shows HTTPS snapshots separately from a connected TCP stream. Neither API startup nor a disabled source opens a connection. This remains regional Norway coverage, not a global AIS service.
 
 API startup does not connect to AIS. A map request or explicit connection test starts the receiver and renews a lease of twice the configured refresh interval, bounded to 30–600 seconds. With no further requests, the receiver disconnects when that lease expires. Disabling the source in the console stops the receiver and blocks new upstream requests. The shared response cache evicts expired entries and keeps at most 128 entries using LRU order.
 
