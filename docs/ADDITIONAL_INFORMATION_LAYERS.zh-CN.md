@@ -48,7 +48,7 @@
 | `/live/air-quality` | Open-Meteo/CAMS 空气质量视口采样 | 15 分钟 |
 | `/live/floods` | Open-Meteo/GloFAS 河流流量视口采样 | 6 小时 |
 | `/live/aircraft` | ADSB.lol 当前飞机 | 5–8 秒 |
-| `/live/vessels` | 挪威沿岸开放 AIS 船舶 | 按需启动接收，前端 8 秒刷新 |
+| `/live/vessels` | 挪威沿岸开放 AIS 船舶 | TCP：按需接收 / 8 秒；HTTPS：共享 60 秒快照 |
 | `/live/ocean-buoys` | NOAA NDBC 最新浮标观测 | 10 分钟 |
 | `/live/cyclones` | GDACS 热带气旋 | 5 分钟 |
 
@@ -72,6 +72,10 @@
 - `LIVE_LAYER_SETTINGS_PATH=/data/maintenance/live-layer-settings.json`
 
 接收器只保留最近 15 分钟船位；静态船名可能晚于位置消息到达，因此初次显示会使用 MMSI。公开流仅覆盖挪威经济区、斯瓦尔巴和扬马延附近，并排除部分小型船只。
+
+TCP 端口不可达时，在 `services/.env` 设置 `AIS_TRANSPORT=https`，再通过正常启动入口重建 API。该模式使用 Kystverket 官方 [Kystdatahuset 实时 GeoJSON API](https://kystdatahuset.kystverket.no/ws/swagger/index.html)，不需要注册或密钥。`AIS_TRANSPORT=tcp` 保留原接收器；`AIS_TCP_ENABLED` 只控制 TCP 接收器，管理页启停开关同时适用于两种方式。
+
+HTTPS 请求在所有视口和客户端间共享 60 秒缓存。适配器把按时间排列的轨迹末端转换为船位点，保留提供方 UTC 观测时间和署名，拒绝无效/空坐标及超过 20 分钟的观测，并在数量截断前按视口裁剪。管理页区分 HTTPS 快照与已连接的 TCP 流。API 启动及信源停用时都不会主动连接。这仍是挪威区域覆盖，不代表全球 AIS 服务。
 
 API 启动时不连接 AIS。地图请求或显式连接测试才启动接收器，并续期为刷新周期两倍的租期，下限 30 秒、上限 600 秒。没有后续请求时，租期结束即断开；管理页停用会停止接收并阻止新的上游请求。共享响应缓存清理过期项，并按 LRU 顺序最多保留 128 项。
 

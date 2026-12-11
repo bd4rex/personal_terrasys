@@ -36,6 +36,7 @@ The repository had no tags or GitHub Releases before this file was introduced. T
 
 ### Fixed
 
+- Added an optional official, keyless HTTPS AIS transport for hosts that cannot reach the Norway TCP stream. Shared snapshot caching, timestamp validation, viewport filtering, and accurate console status keep vessel data usable without opening a persistent socket.
 - Treat an unconfigured Windows WSL `bash.exe` shim as unavailable during static checks instead of failing the entire Windows validation; usable Bash installations and Linux CI still parse every shell entry point.
 - Kept the verified existing geocoder and routing scope usable while newly installed regions are still being indexed.
 - Kept a regional PMTiles vector fallback visible until OSM Carto has caught up, preventing blank maps after installing a region.
