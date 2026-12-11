@@ -26,6 +26,14 @@ The kit does not include Windows or the Docker Desktop installer. Archive a test
 4. Record the successful recovery report and kit ID on paper.
 5. Protect the disk physically: the database backup can contain private locations, notes, tracks, and photos.
 
+## Refresh, retention and recovery drills
+
+Refresh checks the original manifest and the selected personal backup before writing a candidate. Unchanged files keep their recorded hashes. The candidate must pass verification before replacing the original. If interrupted between renames, repeat refresh with the same path to restore the original directory. A newer kit that omits images cannot displace the last complete kit.
+
+For a full drill, use an empty disposable Docker engine on the same host with access to the kit and audit directories at the same paths. Pass its context with `-RecoveryContext terrasys-drill` or set `TERRASYS_RECOVERY_CONTEXT`. Without a context override the drill checks the current engine and refuses a populated image store. It loads the archive, disables pulls, checks dependencies, verifies each restored photo against the database and compares running container IDs to the loaded images. The report records `mode=empty-engine`, `archiveLoaded` and `runningImagesVerified`. Temporary containers, volumes and network are removed. Imported images remain in the disposable engine.
+
+Use `test-offline-recovery.cmd -DataOnly` with locally cached images to check a data snapshot separately. Its report records `mode=data-only`. This mode cannot certify a blank-machine restore. For older kits whose Docker references cannot be resolved after import, regenerate the image archive to record the local image IDs.
+
 ## Verify a kit
 
 From the original TerraSys project:
@@ -60,7 +68,7 @@ The restore process:
 4. restores the packaged Nominatim and OSM Carto volumes before Compose starts;
 5. generates new local database and Nominatim passwords;
 6. starts services without rebuilding images or advanced indexes;
-7. restores the newest personal database and media backup;
+7. restores the personal database and media backup selected by the verified kit metadata;
 8. runs the normal health check.
 
 Open `http://localhost:8080/` only after the health check succeeds.

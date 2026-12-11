@@ -162,6 +162,8 @@ D:\TerraSys\backup-terrasys.cmd
 D:\TerraSys\install-backup-task.cmd
 ```
 
+数据库转储和照片清单使用同一快照，按数据库记录逐一校验照片的大小和 SHA256。照片缺失或损坏时会在发布与清理旧版本前终止。备份和恢复共用互斥锁。恢复时使用备份成功后打印的完整目录名，新目录包含小数秒和唯一后缀。
+
 每份备份包含 `terrasys.dump`、媒体和 SHA256 `manifest.json`，默认保留 14 份。第二物理磁盘可使用 `-MirrorRoot E:\TerraSys-BACKUPS`，同盘镜像会被拒绝。
 
 恢复会替换数据库内容：
@@ -177,10 +179,10 @@ D:\TerraSys\restore-terrasys.cmd -BackupDirectory D:\TerraSys\backups\YYYYMMDD-H
 ```powershell
 D:\TerraSys\create-offline-kit.cmd
 D:\TerraSys\verify-offline-kit.cmd -KitDirectory D:\TerraSys\offline-kit\YYYYMMDD-HHMMSS
-D:\TerraSys\test-offline-recovery.cmd -KitDirectory D:\TerraSys\offline-kit\YYYYMMDD-HHMMSS
+D:\TerraSys\test-offline-recovery.cmd -RecoveryContext terrasys-drill -KitDirectory D:\TerraSys\offline-kit\YYYYMMDD-HHMMSS
 ```
 
-恢复包包含应用、地图与来源、共享 PBF、路线、海拔、知识、概览、天气、航海、OSM Carto、Nominatim/OSM Carto 快照和 Docker 镜像，并写入 SHA256 清单。默认只保留最新有效完整包。隔离演练使用 Docker `--internal` 网络，完成后删除临时资源，审计 JSON 保留在 `runtime/recovery-audit`。
+恢复包包含应用、地图与来源、共享 PBF、路线、海拔、知识、概览、天气、航海、OSM Carto、Nominatim/OSM Carto 快照和 Docker 镜像，并写入 SHA256 清单。新建无镜像包时会额外保留最新有效完整包。完整演练使用独立空白 Docker 引擎，示例中的上下文名称为 terrasys-drill。详见[恢复指南](OFFLINE_RECOVERY.zh-CN.md)。隔离演练使用 Docker `--internal` 网络，完成后删除临时容器、网络和卷，加载的镜像保留在演练引擎中。审计 JSON 保留在 `runtime/recovery-audit`。
 
 ## Docker 空间回收
 

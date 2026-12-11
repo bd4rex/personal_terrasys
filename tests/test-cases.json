@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-09-06",
+  "updatedAt": "2026-12-11",
   "profiles": {
     "static": "Repository contracts that need neither Docker nor running TerraSys services.",
     "browser": "Static contracts, service health, and all browser regressions.",
@@ -260,6 +260,7 @@
       "automation": ["scripts/test-offline-recovery.ps1"],
       "assertions": [
         "Database migrations, personal counts, media, PMTiles, Martin, Nominatim, Valhalla, elevation, Kiwix, nginx, and exports work without external network access.",
+        "An empty Docker engine loads the archived images with no pulls. The running containers match the inspected IDs and all stored photos match the restored database.",
         "Temporary recovery containers, volumes, and network are removed after the drill."
       ],
       "evidence": "runtime/recovery-audit report."
@@ -288,7 +289,8 @@
       "assertions": [
         "Slow polling reuses in-flight work and disabled layers stop querying.",
         "Route edits invalidate old responses and saved geometry uses its original input snapshot.",
-        "Empty installed catalogs and reversed or dismissed search responses are handled correctly."
+        "Empty installed catalogs and reversed or dismissed search responses are handled correctly.",
+        "Repeated place submits, late editor responses, GPX refresh failures and partially accepted task batches cannot overwrite later user actions."
       ],
       "evidence": "Node VM tests execute application functions with delayed and reversed requests and simulated MapLibre sources."
     },
@@ -298,12 +300,13 @@
       "area": "recovery",
       "risk": "Interrupted file replacement or database restore can mix versions or discard the only usable recovery snapshot.",
       "profiles": ["static", "browser", "full", "recovery"],
-      "automation": ["tests/operations-reliability.ps1"],
+      "automation": ["tests/operations-reliability.ps1", "tests/backup-reliability.ps1"],
       "assertions": [
         "Incomplete detail builds do not replace the active map.",
         "Every map activation failure point can restore consistent file pairs.",
         "Interrupted recovery can itself be retried without consuming original snapshots.",
-        "Personal restore failures preserve database/media checkpoints and coordinate service availability."
+        "Personal restore failures preserve database/media checkpoints and coordinate service availability.",
+        "Same-second backups use separate staging and dump paths. Missing or damaged media prevents publication and pruning."
       ],
       "evidence": "Temporary-directory failure injection, simulated Docker, and termination of test-owned processes; no production database or map changes."
     },
@@ -318,9 +321,25 @@
         "Required configurations and Linux entry points survive empty-directory restore.",
         "Repeated refresh excludes transient verification receipts.",
         "Map snapshot copying respects mutation locks and rejects source hash mismatches.",
-        "Image inventory uses the build dependency digest and rejects mismatched overrides."
+        "Image inventory uses the build dependency digest and rejects mismatched overrides.",
+        "Refresh preserves prior checksums and validates the nested backup. Retention protects the last complete kit.",
+        "Full recovery rejects a warm daemon, missing images, failed archive load and conflicting runtime image IDs."
       ],
       "evidence": "Temporary project copy, refresh, verification and empty-directory restore; archive metadata checks do not replace real Docker load and offline rebuild drills."
+    },
+    {
+      "id": "TC-RELIABILITY-005",
+      "title": "Consistent personal media, exports and maintenance cancellation",
+      "area": "personal data",
+      "risk": "A failed delete, interrupted upload or stale queue snapshot can silently lose data or user intent.",
+      "profiles": ["static", "browser", "full", "recovery"],
+      "automation": ["tests/test_backend_reliability.py", "tests/worker-cancel.ps1"],
+      "assertions": [
+        "Failed owner deletion retains all photos, cleanup retries use physical paths, and partial uploads are repaired.",
+        "ZIP exports fail on missing or corrupt media and concurrent responses deliver separate snapshots.",
+        "Worker claims and command preparation honor cancellation. PostGIS checks verify cascading deletes and GPX retries."
+      ],
+      "evidence": "FastAPI requests, temporary files, PowerShell worker fixtures and dedicated PostGIS transactions."
     }
   ]
 }

@@ -1,14 +1,18 @@
 param(
-  [int]$Keep = 14,
+  [ValidateRange(1, 100000)][int]$Keep = 14,
+  [switch]$PassThru,
   [string]$MirrorRoot = $env:TERRASYS_BACKUP_MIRROR
 )
 
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 $backupRoot = Join-Path $root "backups"
-$timestamp = Get-Date -Format "yyyyMMdd-HHmmss"
+$id = [guid]::NewGuid().ToString('N')
+$timestamp = (Get-Date -Format "yyyyMMdd-HHmmss-fffffff") + "-$id"
 $target = Join-Path $backupRoot $timestamp
-$dumpFile = Join-Path $target "terrasys.dump"
+$stage = Join-Path $backupRoot ".pending-$id"
+$dumpFile = Join-Path $stage "terrasys.dump"
+$containerPath = "/tmp/terrasys-backup-$id.dump"
 $mediaRoot = Join-Path $root "data\media"
 
 function Assert-NativeSuccess([string]$Operation) {
@@ -30,33 +34,72 @@ function Test-ChildDirectory([string]$Candidate, [string]$Parent) {
   return $normalizedCandidate.StartsWith($prefix, $comparison)
 }
 
-New-Item -ItemType Directory -Force -Path $target | Out-Null
+function Get-BackupEntry([string]$Path, [string]$Relative) {
+  $file = Get-Item -LiteralPath $Path
+  return [pscustomobject]@{
+    Path = $Relative
+    Bytes = $file.Length
+    SHA256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $Path).Hash.ToLowerInvariant()
+  }
+}
 
+$recoveryRoot = Join-Path $root 'data/restore-recovery'
+New-Item -ItemType Directory -Force -Path $backupRoot, $recoveryRoot | Out-Null
+# Use the same exclusive lock as restore, including interrupted recovery.
+$operationLock = [IO.File]::Open((Join-Path $recoveryRoot 'operation.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
 try {
+  if (Test-Path -LiteralPath (Join-Path $recoveryRoot 'active.json')) { throw 'Recover the interrupted restore before backing up.' }
+  New-Item -ItemType Directory -Path $stage | Out-Null
   Write-Host "Creating PostGIS backup..."
-  docker exec terrasys-postgis pg_dump -U gis -d terrasys -Fc -f /tmp/terrasys.dump
-  Assert-NativeSuccess "Creating the PostgreSQL dump"
-  docker cp "terrasys-postgis:/tmp/terrasys.dump" $dumpFile
+  # Keep the exporting transaction open until pg_dump has imported its snapshot.
+  # Only a successful dump publishes the unique file that docker cp will read.
+  $snapshotSql = @'
+BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
+SELECT pg_export_snapshot() AS snapshot_id \gset
+\setenv TERRASYS_SNAPSHOT :snapshot_id
+\! pg_dump -U gis -d terrasys -Fc --snapshot="$TERRASYS_SNAPSHOT" -f __DUMP__.part && mv __DUMP__.part __DUMP__
+SELECT json_build_object('files', COALESCE(json_agg(ref), '[]'::json)) FROM
+  (SELECT DISTINCT stored_path, byte_size, sha256 FROM app.media ORDER BY stored_path) AS ref;
+COMMIT;
+'@
+  $snapshotSql = $snapshotSql.Replace('__DUMP__', $containerPath).Replace([string][char]13, '')
+  $inventory = $snapshotSql | docker exec -i terrasys-postgis psql -X -qAt -v ON_ERROR_STOP=1 -U gis -d terrasys
+  Assert-NativeSuccess "Reading the backup snapshot"
+  $snapshot = ($inventory -join [Environment]::NewLine) | ConvertFrom-Json
+  if ($null -eq $snapshot -or -not $snapshot.PSObject.Properties['files'] -or $snapshot.files -isnot [array]) {
+    throw 'Missing database media inventory.'
+  }
+  docker cp "terrasys-postgis:$containerPath" $dumpFile | Out-Host
   Assert-NativeSuccess "Copying the PostgreSQL dump"
-  docker exec terrasys-postgis rm /tmp/terrasys.dump
-  Assert-NativeSuccess "Removing the temporary container dump"
-  if ((Get-Item $dumpFile).Length -lt 1024) {
+  if ((Get-Item -LiteralPath $dumpFile).Length -lt 1024) {
     throw "Database backup is unexpectedly small."
   }
 
-  if (Test-Path $mediaRoot) {
-    Copy-Item -LiteralPath $mediaRoot -Destination (Join-Path $target "media") -Recurse -Force
-  }
-
-  $hashes = Get-ChildItem $target -Recurse -File | ForEach-Object {
-    $hash = Get-FileHash -Algorithm SHA256 -LiteralPath $_.FullName
-    [pscustomobject]@{
-      Path = $_.FullName.Substring($target.Length + 1).Replace("\", "/")
-      Bytes = $_.Length
-      SHA256 = $hash.Hash.ToLowerInvariant()
+  $entries = [Collections.Generic.List[object]]::new()
+  $entries.Add((Get-BackupEntry $dumpFile 'terrasys.dump'))
+  $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+  foreach ($ref in $snapshot.files) {
+    $relative = ([string]$ref.stored_path).Replace('\', '/')
+    $segments = $relative.Split('/')
+    if ([IO.Path]::IsPathRooted($relative) -or $relative.Contains(':') -or $segments -contains '' -or
+        $segments -contains '.' -or $segments -contains '..' -or -not $seen.Add($relative)) {
+      throw "Invalid or conflicting media reference in the snapshot: $relative"
     }
+    $source = Join-Path $mediaRoot $relative
+    $copy = Join-Path $stage "media/$relative"
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $copy) | Out-Null
+    Copy-Item -LiteralPath $source -Destination $copy -ErrorAction Stop
+    $entry = Get-BackupEntry $copy "media/$relative"
+    if ($entry.Bytes -ne [int64]$ref.byte_size -or $entry.SHA256 -ne [string]$ref.sha256) {
+      throw "Media changed or is corrupt: $relative"
+    }
+    $entries.Add($entry)
   }
-  $hashes | ConvertTo-Json -Depth 3 | Set-Content -Encoding UTF8 (Join-Path $target "manifest.json")
+  [IO.File]::WriteAllText((Join-Path $stage 'manifest.json'), (ConvertTo-Json -InputObject $entries.ToArray() -Depth 4), [Text.UTF8Encoding]::new($false))
+  if (-not (Test-ChildDirectory $stage $backupRoot) -or -not (Test-ChildDirectory $target $backupRoot)) {
+    throw 'Invalid backup publication path.'
+  }
+  [IO.Directory]::Move($stage, $target)
 
   if ($MirrorRoot) {
     $mirrorRootFull = Normalize-DirectoryPath $MirrorRoot
@@ -74,12 +117,16 @@ try {
       throw "Backup mirror must be on a different filesystem from the project."
     }
     $mirrorTarget = Join-Path $mirrorRootFull $timestamp
+    if (Test-Path -LiteralPath $mirrorTarget) { throw 'Backup mirror destination already exists.' }
     Copy-Item -LiteralPath $target -Destination $mirrorTarget -Recurse -Force
     Write-Host "Backup mirrored to: $mirrorTarget"
   }
 
   $resolvedBackupRoot = Normalize-DirectoryPath (Resolve-Path $backupRoot).Path
-  Get-ChildItem $backupRoot -Directory | Sort-Object Name -Descending | Select-Object -Skip $Keep | ForEach-Object {
+  Get-ChildItem -LiteralPath $backupRoot -Directory | Where-Object {
+    $_.Name -match '^\d{8}-\d{6}(-\d{7}-[a-f0-9]{32})?$' -and $_.Name -ne $timestamp -and
+    (Test-Path -LiteralPath (Join-Path $_.FullName 'manifest.json') -PathType Leaf)
+  } | Sort-Object Name -Descending | Select-Object -Skip ($Keep - 1) | ForEach-Object {
     $resolved = (Resolve-Path $_.FullName).Path
     if (-not (Test-ChildDirectory -Candidate $resolved -Parent $resolvedBackupRoot)) {
       throw "Refusing to remove backup outside $resolvedBackupRoot"
@@ -88,8 +135,15 @@ try {
   }
 
   Write-Host "Backup created: $target"
+  if ($PassThru) { Get-Item -LiteralPath $target }
 }
-catch {
-  docker exec terrasys-postgis rm -f /tmp/terrasys.dump 2>$null
-  throw
+finally {
+  try {
+    if ((Test-Path -LiteralPath $stage) -and (Test-ChildDirectory $stage $backupRoot) -and
+        [IO.Path]::GetFileName($stage) -eq ".pending-$id") {
+      Remove-Item -LiteralPath $stage -Recurse -Force
+    }
+    docker exec terrasys-postgis rm -f $containerPath "$containerPath.part" 2>$null | Out-Null
+  }
+  finally { $operationLock.Dispose() }
 }

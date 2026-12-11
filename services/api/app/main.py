@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import mimetypes
 import os
@@ -24,13 +25,16 @@ from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 from defusedxml import ElementTree
-from fastapi import FastAPI, File, HTTPException, Query, UploadFile
+from fastapi import FastAPI, File, Header, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse, Response
 from PIL import Image
+from psycopg.errors import ForeignKeyViolation
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool
 from pydantic import BaseModel, Field, ValidationError, field_validator
+from starlette.background import BackgroundTask
+from starlette.concurrency import run_in_threadpool
 from starlette.requests import Request as StarletteRequest
 
 from app.personal_export import gpx_document
@@ -72,7 +76,7 @@ OSM_CARTO_URL = os.environ.get("OSM_CARTO_URL", "http://osm-carto:80").rstrip("/
 MAINTENANCE_ROOT = Path(os.environ.get("MAINTENANCE_ROOT", "/data/maintenance"))
 RESOURCE_INVENTORY_CACHE_PATH = MAINTENANCE_ROOT / "resource-inventory-cache.json"
 RESOURCE_INVENTORY_REVISION_PATH = MAINTENANCE_ROOT / "resource-inventory-revision.json"
-RESOURCE_INVENTORY_SCHEMA = 3
+RESOURCE_INVENTORY_SCHEMA = 4
 MAP_PACK_STATE_PATH = MAINTENANCE_ROOT / "map-pack-state.json"
 SHARED_INDEX_STATE_PATH = MAINTENANCE_ROOT / "shared-index-state.json"
 MAX_MEDIA_BYTES = 50 * 1024 * 1024
@@ -451,6 +455,17 @@ def maintenance_settings() -> dict[str, Any]:
     return {"enabled": bool(stored.get("enabled", DEFAULT_MAINTENANCE_SETTINGS["enabled"])), "resources": resources}
 
 
+def read_maintenance_job(path: Path) -> dict[str, Any] | None:
+    job = read_json_file(path)
+    if job and job.get("status") in {"queued", "running"} and path.with_suffix(".cancel").exists():
+        job["cancelRequested"] = True
+        if job["status"] == "queued":
+            job.update(status="cancelled", message="任务已取消")
+        else:
+            job["message"] = "正在取消任务"
+    return job
+
+
 def maintenance_jobs() -> list[dict[str, Any]]:
     jobs: list[dict[str, Any]] = []
     try:
@@ -458,7 +473,7 @@ def maintenance_jobs() -> list[dict[str, Any]]:
     except OSError:
         paths = []
     for path in paths:
-        job = read_json_file(path)
+        job = read_maintenance_job(path)
         if job:
             jobs.append(job)
     ordered = sorted(jobs, key=lambda item: str(item.get("requestedAt", "")), reverse=True)
@@ -2090,6 +2105,7 @@ def warm_map_catalog_caches() -> None:
 @app.on_event("startup")
 def schedule_map_catalog_cache_warmup() -> None:
     live_layers.start()
+    Thread(target=retry_media_cleanup, name="media-cleanup", daemon=True).start()
     Thread(target=warm_map_catalog_caches, name="map-catalog-warmup", daemon=True).start()
 
 
@@ -2494,8 +2510,17 @@ def build_resource_inventory(check_upstream: bool = False) -> dict[str, Any]:
             - legacy_source_usage["files"],
         ),
     }
-    offline_kit_directories = [path for path in OFFLINE_KIT_ROOT.iterdir() if path.is_dir()] if OFFLINE_KIT_ROOT.is_dir() else []
-    verified_offline_kits = sum(1 for path in offline_kit_directories if not path.name.endswith(".failed") and offline_kit_is_verified(path))
+    offline_kit_directories = [
+        path for path in OFFLINE_KIT_ROOT.iterdir() if path.is_dir() and not path.name.startswith(".refresh-")
+    ] if OFFLINE_KIT_ROOT.is_dir() else []
+    verified_paths = [
+        path for path in offline_kit_directories if not path.name.endswith(".failed") and offline_kit_is_verified(path)
+    ]
+    verified_offline_kits = len(verified_paths)
+    rebuild_ready_kits = sum(
+        1 for path in verified_paths if (read_json_file(path / "verification.json") or {}).get("rebuildReady") is True
+        and (path / "docker" / "terrasys-images.tar").is_file()
+    )
     failed_offline_kits = sum(1 for path in offline_kit_directories if path.name.endswith(".failed"))
     unverified_offline_kits = max(0, len(offline_kit_directories) - verified_offline_kits - failed_offline_kits)
     routing_core_bytes = routing_usage["bytes"]
@@ -2673,7 +2698,7 @@ def build_resource_inventory(check_upstream: bool = False) -> dict[str, Any]:
             "name": "设置与维护",
             "items": [
                 {"id": "backups", "name": "本地备份", "icon": "archive", "bytes": backup_usage["bytes"], "files": backup_usage["files"], "status": "ready", "subtitle": "数据库、媒体与校验清单"},
-                {"id": "offline-kits", "name": "完整恢复包", "icon": "hard-drive-download", "bytes": offline_kit_usage_value["bytes"], "files": offline_kit_usage_value["files"], "status": "warning" if failed_offline_kits or unverified_offline_kits else "ready", "subtitle": f"{len(offline_kit_directories)} 个恢复包 · {verified_offline_kits} 个已验证 · {unverified_offline_kits} 个未验证 · {failed_offline_kits} 个失败"},
+                {"id": "offline-kits", "name": "完整恢复包", "icon": "hard-drive-download", "bytes": offline_kit_usage_value["bytes"], "files": offline_kit_usage_value["files"], "status": "warning" if not rebuild_ready_kits or failed_offline_kits or unverified_offline_kits else "ready", "subtitle": f"{len(offline_kit_directories)} 个恢复包 · {rebuild_ready_kits} 个含重建镜像 · {verified_offline_kits} 个已验证 · {unverified_offline_kits} 个未验证 · {failed_offline_kits} 个失败"},
                 {"id": "web-assets", "name": "地图字体与界面资源", "icon": "languages", "bytes": web_usage["bytes"], "files": web_usage["files"], "status": "ready", "subtitle": "字形、图标、脚本与样式"},
                 {"id": "regenerable-caches", "name": "可再生缓存", "icon": "layers", "bytes": terrain_cache_usage["bytes"] + build_cache_usage["bytes"], "files": terrain_cache_usage["files"] + build_cache_usage["files"], "status": "cache", "subtitle": "地形瓦片、构建临时文件与资源盘点缓存"},
             ],
@@ -3133,21 +3158,22 @@ def cancel_maintenance_job(job_id: str) -> dict[str, Any]:
         raise HTTPException(status_code=404, detail="Maintenance job not found")
     if job.get("status") not in {"queued", "running"}:
         raise HTTPException(status_code=409, detail="Only queued or running jobs can be cancelled")
-    job["cancelRequested"] = True
-    if job.get("status") == "queued":
-        job["status"] = "cancelled"
-        job["message"] = "任务已取消"
-        job["finishedAt"] = datetime.now().astimezone().isoformat()
-    else:
-        job["message"] = "正在取消任务"
-    write_json_file(path, job)
+    worker = maintenance_worker_state()
+    if worker.get("online") and int(worker.get("schemaVersion") or 0) < 3:
+        raise HTTPException(status_code=409, detail="请先重启维护服务以支持可靠取消")
+    # The worker owns status after enqueue. Its atomic JSON replacements cannot
+    # overwrite this separate, monotonic request. Retries get a new job ID.
+    path.with_suffix(".cancel").touch(exist_ok=True)
+    job = read_maintenance_job(path)
+    if not job or job.get("status") not in {"cancelled", "running"}:
+        raise HTTPException(status_code=409, detail="Maintenance job already completed")
     return job
 
 
 @app.post("/maintenance/jobs/{job_id}/retry", status_code=202)
 def retry_maintenance_job(job_id: str) -> dict[str, Any]:
     path = MAINTENANCE_ROOT / "jobs" / f"{job_id}.json"
-    job = read_json_file(path)
+    job = read_maintenance_job(path)
     if not job:
         raise HTTPException(status_code=404, detail="Maintenance job not found")
     if job.get("status") not in {"failed", "cancelled"}:
@@ -3190,7 +3216,8 @@ def status() -> dict[str, Any]:
         ).fetchone()
     backup = None
     if BACKUP_ROOT.is_dir():
-        directories = sorted((path for path in BACKUP_ROOT.iterdir() if path.is_dir()), reverse=True)
+        directories = sorted((path for path in BACKUP_ROOT.iterdir()
+                              if path.is_dir() and not path.name.startswith(".pending-")), reverse=True)
         if directories:
             latest = directories[0]
             manifest = latest / "manifest.json"
@@ -3450,12 +3477,7 @@ def update_place(place_id: str, payload: PlaceInput) -> dict[str, Any]:
 
 @app.delete("/places/{place_id}")
 def delete_place(place_id: str) -> dict[str, str]:
-    delete_linked_media("place_id", place_id)
-    with pool.connection() as conn:
-        row = conn.execute("DELETE FROM app.places WHERE id=%s RETURNING id", [place_id]).fetchone()
-    if not row:
-        raise HTTPException(status_code=404, detail="Place not found")
-    return {"deleted": row["id"]}
+    return delete_media_owner("place", place_id)
 
 
 @app.get("/tracks.geojson")
@@ -3532,39 +3554,71 @@ def update_track(track_id: str, payload: TrackInput) -> dict[str, Any]:
     return row
 
 
-def remove_media_files(rows: list[dict[str, Any]]) -> None:
-    for row in rows:
+def lock_media(conn: Any) -> None:
+    # Serialize publishers and garbage collection across API processes. Reads
+    # (including pg_dump) remain available. Released on commit or rollback.
+    conn.execute("LOCK TABLE app.media IN SHARE ROW EXCLUSIVE MODE")
+
+
+def queue_media_cleanup(paths: list[str]) -> Path | None:
+    if not paths:
+        return None
+    # Write before committing. Even if the commit fails, cleanup rechecks the
+    # actual references under the same database lock before touching any file.
+    pending = MAINTENANCE_ROOT / "media-cleanup" / f"{uuid.uuid4().hex}.json"
+    write_json_file(pending, {"paths": sorted(set(paths))})
+    return pending
+
+
+def finish_media_cleanup(pending: Path | None) -> None:
+    if not pending:
+        return
+    try:
         with pool.connection() as conn:
-            duplicate = conn.execute(
-                "SELECT 1 FROM app.media WHERE sha256=%s LIMIT 1", [row["sha256"]]
-            ).fetchone()
-        if duplicate:
-            continue
-        path = (MEDIA_ROOT / row["stored_path"]).resolve()
-        if MEDIA_ROOT.resolve() in path.parents and path.is_file():
-            path.unlink()
+            lock_media(conn)
+            if not pending.exists():
+                return
+            paths = json.loads(pending.read_text(encoding="utf-8"))["paths"]
+            used = {row["stored_path"] for row in conn.execute(
+                "SELECT DISTINCT stored_path FROM app.media WHERE stored_path = ANY(%s)", [paths]
+            ).fetchall()}
+            for relative in set(paths) - used:
+                path = (MEDIA_ROOT / relative).resolve()
+                if MEDIA_ROOT.resolve() not in path.parents:
+                    raise ValueError("Invalid media cleanup path")
+                path.unlink(missing_ok=True)
+            pending.unlink(missing_ok=True)
+    except Exception:
+        # The database change has committed. A failed unlink is retryable and
+        # must not turn a successful delete into an apparent failed write.
+        logging.exception("Deferred media cleanup: %s", pending.name)
 
 
-def delete_linked_media(column: str, record_id: str) -> list[dict[str, Any]]:
-    if column not in {"place_id", "track_id"}:
-        raise ValueError("unsupported media relationship")
+def retry_media_cleanup() -> None:
+    for pending in (MAINTENANCE_ROOT / "media-cleanup").glob("*.json"):
+        finish_media_cleanup(pending)
+
+
+def delete_media_owner(kind: str, record_id: str) -> dict[str, str]:
+    table, column = {"place": ("places", "place_id"), "track": ("tracks", "track_id")}[kind]
     with pool.connection() as conn:
-        rows = conn.execute(
-            f"DELETE FROM app.media WHERE {column}=%s RETURNING stored_path, sha256", [record_id]
-        ).fetchall()
-    removed = list(rows)
-    remove_media_files(removed)
-    return removed
+        lock_media(conn)
+        owner = conn.execute(f"SELECT id FROM app.{table} WHERE id=%s FOR UPDATE", [record_id]).fetchone()
+        if not owner:
+            raise HTTPException(status_code=404, detail=f"{kind.title()} not found")
+        paths = conn.execute(f"SELECT stored_path FROM app.media WHERE {column}=%s", [record_id]).fetchall()
+        # Migration 007 cascades to app.media in this same transaction.
+        deleted = conn.execute(f"DELETE FROM app.{table} WHERE id=%s RETURNING id", [record_id]).fetchone()
+        if not deleted:
+            raise HTTPException(status_code=409, detail="Record could not be deleted")
+        pending = queue_media_cleanup([row["stored_path"] for row in paths])
+    finish_media_cleanup(pending)
+    return {"deleted": deleted["id"]}
 
 
 @app.delete("/tracks/{track_id}")
 def delete_track(track_id: str) -> dict[str, str]:
-    delete_linked_media("track_id", track_id)
-    with pool.connection() as conn:
-        row = conn.execute("DELETE FROM app.tracks WHERE id=%s RETURNING id", [track_id]).fetchone()
-    if not row:
-        raise HTTPException(status_code=404, detail="Track not found")
-    return {"deleted": row["id"]}
+    return delete_media_owner("track", track_id)
 
 
 def local_name(tag: str) -> str:
@@ -3572,7 +3626,10 @@ def local_name(tag: str) -> str:
 
 
 @app.post("/imports/gpx", status_code=201)
-async def import_gpx(file: UploadFile = File(...)) -> dict[str, Any]:
+async def import_gpx(
+    file: UploadFile = File(...),
+    idempotency_key: str | None = Header(default=None, min_length=1, max_length=128),
+) -> dict[str, Any]:
     content = await file.read(16 * 1024 * 1024 + 1)
     if len(content) > 16 * 1024 * 1024:
         raise HTTPException(status_code=413, detail="GPX file is too large")
@@ -3614,8 +3671,27 @@ async def import_gpx(file: UploadFile = File(...)) -> dict[str, Any]:
 
     if not payloads:
         raise HTTPException(status_code=422, detail="No valid GPX tracks were found")
+    return await run_in_threadpool(commit_gpx, payloads, idempotency_key, hashlib.sha256(content).hexdigest())
+
+
+def commit_gpx(payloads: list[TrackInput], key: str | None, digest: str) -> dict[str, Any]:
     with pool.connection() as conn:
+        if key:
+            conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", [key])
+            conn.execute("DELETE FROM public.terrasys_gpx_import_receipts WHERE created_at < now() - interval '7 days'")
+            previous = conn.execute(
+                "SELECT content_sha256, track_ids FROM public.terrasys_gpx_import_receipts WHERE request_id=%s", [key]
+            ).fetchone()
+            if previous:
+                if previous["content_sha256"] != digest:
+                    raise HTTPException(status_code=409, detail="Import key already used for another GPX file")
+                return {"created": previous["track_ids"], "count": len(previous["track_ids"])}
         created = [insert_track_in_connection(conn, payload, source="gpx") for payload in payloads]
+        if key:
+            conn.execute(
+                "INSERT INTO public.terrasys_gpx_import_receipts (request_id, content_sha256, track_ids) VALUES (%s, %s, %s)",
+                [key, digest, created],
+            )
     return {"created": created, "count": len(created)}
 
 
@@ -3644,37 +3720,59 @@ async def upload_media(
     if len(content) > MAX_MEDIA_BYTES:
         raise HTTPException(status_code=413, detail="Image is too large")
 
+    return await run_in_threadpool(
+        store_media, content, file.filename or "image", file.content_type, place_id, track_id, note
+    )
+
+
+def publish_media(destination: Path, content: bytes, digest: str) -> None:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if (destination.is_file() and destination.stat().st_size == len(content)
+            and sha256_file(destination) == digest):
+        return
+    temporary = destination.with_name(f".{uuid.uuid4().hex}.partial")
+    try:
+        with temporary.open("xb") as output:
+            if output.write(content) != len(content):
+                raise OSError("Incomplete media write")
+            output.flush()
+            os.fsync(output.fileno())
+        if temporary.stat().st_size != len(content) or sha256_file(temporary) != digest:
+            raise OSError("Media checksum mismatch")
+        os.replace(temporary, destination)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def store_media(
+    content: bytes, filename: str, content_type: str | None,
+    place_id: str | None, track_id: str | None, note: str,
+) -> dict[str, Any]:
     captured_at = image_captured_at(content)
     digest = hashlib.sha256(content).hexdigest()
-    suffix = Path(file.filename or "image").suffix.lower()
+    suffix = Path(filename).suffix.lower()
     if suffix not in {".jpg", ".jpeg", ".png", ".webp", ".gif", ".tif", ".tiff"}:
-        suffix = mimetypes.guess_extension(file.content_type or "") or ".img"
+        suffix = mimetypes.guess_extension(content_type or "") or ".img"
     relative_path = Path(digest[:2]) / f"{digest}{suffix}"
-    destination = MEDIA_ROOT / relative_path
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    created_file = not destination.exists()
-    if not destination.exists():
-        destination.write_bytes(content)
-
     media_id = str(uuid.uuid4())
     with pool.connection() as conn:
+        lock_media(conn)
         try:
-            row = conn.execute(
+            conn.execute(
                 """
                 INSERT INTO app.media
                   (id, place_id, track_id, original_name, stored_path, mime_type,
                    byte_size, sha256, captured_at, note)
                 VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                RETURNING id
                 """,
-                [media_id, place_id, track_id, file.filename or "image", relative_path.as_posix(),
-                 file.content_type or "application/octet-stream", len(content), digest, captured_at, note[:10000]],
-            ).fetchone()
-        except Exception as exc:
-            if created_file and destination.is_file():
-                destination.unlink()
+                [media_id, place_id, track_id, filename, relative_path.as_posix(),
+                 content_type or "application/octet-stream", len(content), digest, captured_at, note[:10000]],
+            )
+        except ForeignKeyViolation as exc:
             raise HTTPException(status_code=422, detail="Media link target was not found") from exc
-    return {"id": row["id"], "sha256": digest, "captured_at": captured_at}
+        # Leave the insert uncommitted until a complete file is in place.
+        publish_media(MEDIA_ROOT / relative_path, content, digest)
+    return {"id": media_id, "sha256": digest, "captured_at": captured_at}
 
 
 @app.get("/media")
@@ -3716,29 +3814,26 @@ def media_content(media_id: str) -> FileResponse:
 @app.delete("/media/orphans")
 def delete_orphan_media() -> dict[str, int]:
     with pool.connection() as conn:
+        lock_media(conn)
         rows = conn.execute(
-            "DELETE FROM app.media WHERE place_id IS NULL AND track_id IS NULL RETURNING stored_path, sha256"
+            "DELETE FROM app.media WHERE place_id IS NULL AND track_id IS NULL RETURNING stored_path"
         ).fetchall()
-    removed = list(rows)
-    remove_media_files(removed)
-    return {"deleted": len(removed)}
+        queue_media_cleanup([row["stored_path"] for row in rows])
+    retry_media_cleanup()
+    return {"deleted": len(rows)}
 
 
 @app.delete("/media/{media_id}")
 def delete_media(media_id: str) -> dict[str, str]:
     with pool.connection() as conn:
+        lock_media(conn)
         row = conn.execute(
-            "DELETE FROM app.media WHERE id=%s RETURNING stored_path, sha256", [media_id]
+            "DELETE FROM app.media WHERE id=%s RETURNING stored_path", [media_id]
         ).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="Media not found")
-        duplicate = conn.execute(
-            "SELECT 1 FROM app.media WHERE sha256=%s LIMIT 1", [row["sha256"]]
-        ).fetchone()
-    if not duplicate:
-        path = (MEDIA_ROOT / row["stored_path"]).resolve()
-        if MEDIA_ROOT.resolve() in path.parents and path.is_file():
-            path.unlink()
+        pending = queue_media_cleanup([row["stored_path"]])
+    finish_media_cleanup(pending)
     return {"deleted": media_id}
 
 
@@ -3780,50 +3875,71 @@ def export_geojson() -> dict[str, Any]:
 def export_personal_archive() -> FileResponse:
     generated_at = datetime.now().astimezone()
     archive_name = f"TerraSys-personal-{generated_at.strftime('%Y%m%d-%H%M%S')}.zip"
-    target = EXPORT_ROOT / archive_name
-    geojson_bytes = json.dumps(export_geojson(), ensure_ascii=False, indent=2, default=str).encode("utf-8")
     with pool.connection() as conn:
+        conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        places = [place_feature(row) for row in conn.execute(PLACE_SELECT + " ORDER BY updated_at DESC").fetchall()]
+        tracks = [track_feature(row) for row in conn.execute(TRACK_SELECT + " ORDER BY updated_at DESC").fetchall()]
         collections = conn.execute(
             "SELECT id, name, color, note, created_at, updated_at FROM app.collections ORDER BY name"
         ).fetchall()
         media = conn.execute(
             "SELECT id, place_id, track_id, original_name, stored_path, mime_type, byte_size, sha256, captured_at, note, created_at FROM app.media ORDER BY created_at"
         ).fetchall()
-    collections_bytes = json.dumps(list(collections), ensure_ascii=False, indent=2, default=str).encode("utf-8")
-    media_bytes = json.dumps(list(media), ensure_ascii=False, indent=2, default=str).encode("utf-8")
-    gpx_bytes = gpx_document(tracks_geojson(q="")["features"]).encode("utf-8")
-    manifest_entries: list[dict[str, Any]] = []
+
+    def encode(value: Any) -> bytes:
+        return json.dumps(value, ensure_ascii=False, indent=2, default=str).encode("utf-8")
+
     payloads = {
-        "personal.geojson": geojson_bytes,
-        "collections.json": collections_bytes,
-        "media.json": media_bytes,
-        "tracks.gpx": gpx_bytes,
+        "personal.geojson": encode({
+            "type": "FeatureCollection", "generated_at": generated_at.isoformat(), "features": places + tracks,
+        }),
+        "collections.json": encode(collections),
+        "media.json": encode(media),
+        "tracks.gpx": gpx_document(tracks).encode("utf-8"),
     }
-    with zipfile.ZipFile(target, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
-        for name, content in payloads.items():
-            archive.writestr(name, content)
-            manifest_entries.append({"path": name, "bytes": len(content), "sha256": hashlib.sha256(content).hexdigest()})
-        archived_paths: set[str] = set()
-        for item in media:
-            relative = str(item["stored_path"])
-            if relative in archived_paths:
-                continue
-            path = (MEDIA_ROOT / relative).resolve()
-            if MEDIA_ROOT.resolve() not in path.parents or not path.is_file():
-                continue
-            archive_path = f"media/{relative.replace(os.sep, '/')}"
-            archive.write(path, archive_path)
-            manifest_entries.append({"path": archive_path, "bytes": path.stat().st_size, "sha256": hashlib.sha256(path.read_bytes()).hexdigest()})
-            archived_paths.add(relative)
-        manifest = {
-            "schemaVersion": 1,
-            "generatedAt": generated_at.isoformat(),
-            "counts": {"features": len(export_geojson()["features"]), "collections": len(collections), "media": len(media)},
-            "files": manifest_entries,
-        }
-        archive.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8"))
-    for pattern in ("TerraSys-personal-*.zip", "terrasys-personal-*.zip"):
-        for path in EXPORT_ROOT.glob(pattern):
-            if path != target and generated_at.timestamp() - path.stat().st_mtime > 7 * 86400:
-                path.unlink(missing_ok=True)
-    return FileResponse(target, media_type="application/zip", filename=archive_name)
+    manifest_entries: list[dict[str, Any]] = []
+    target = EXPORT_ROOT / f"TerraSys-personal-{uuid.uuid4().hex}.zip"
+    try:
+        with zipfile.ZipFile(target, "x", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
+            for name, content in payloads.items():
+                archive.writestr(name, content)
+                manifest_entries.append({"path": name, "bytes": len(content), "sha256": hashlib.sha256(content).hexdigest()})
+            archived: dict[str, tuple[int, str]] = {}
+            for item in media:
+                relative = item["stored_path"]
+                if relative not in archived:
+                    entry = archive_media(archive, relative)
+                    archived[relative] = entry["bytes"], entry["sha256"]
+                    manifest_entries.append(entry)
+                if archived[relative] != (item["byte_size"], item["sha256"]):
+                    raise HTTPException(status_code=409, detail="Media checksum mismatch. Archive not created.")
+            archive.writestr("manifest.json", encode({
+                "schemaVersion": 1,
+                "generatedAt": generated_at.isoformat(),
+                "counts": {"features": len(places) + len(tracks), "collections": len(collections), "media": len(media)},
+                "files": manifest_entries,
+            }))
+        return FileResponse(target, media_type="application/zip", filename=archive_name,
+                            background=BackgroundTask(target.unlink, missing_ok=True))
+    except BaseException:
+        target.unlink(missing_ok=True)
+        raise
+
+
+def archive_media(archive: zipfile.ZipFile, relative: str) -> dict[str, Any]:
+    path = (MEDIA_ROOT / relative).resolve()
+    if (MEDIA_ROOT.resolve() not in path.parents or Path(relative).as_posix() != relative
+            or ".." in Path(relative).parts or Path(relative).is_absolute() or not path.is_file()):
+        raise HTTPException(status_code=409, detail="Missing or invalid media. Archive not created.")
+    archive_path = f"media/{relative}"
+    digest = hashlib.sha256()
+    size = 0
+    try:
+        with path.open("rb") as source, archive.open(archive_path, "w") as output:
+            for block in iter(lambda: source.read(1024 * 1024), b""):
+                output.write(block)
+                digest.update(block)
+                size += len(block)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=409, detail="Media disappeared. Archive not created.") from exc
+    return {"path": archive_path, "bytes": size, "sha256": digest.hexdigest()}

@@ -5,6 +5,7 @@ param(
   [string]$UiImage = "terrasys-ui-test:suite",
   [string]$BrowserBaseUrl = "http://127.0.0.1",
   [string]$KitDirectory = "",
+  [string]$RecoveryContext = $env:TERRASYS_RECOVERY_CONTEXT,
   [string]$PythonExecutable = "",
   [switch]$SkipImageBuild
 )
@@ -82,7 +83,7 @@ Invoke-SuiteStep -Id "python-reliability" -Description "MCP framing, GPX transac
 Invoke-SuiteStep -Id "frontend-reliability" -Description "delayed responses, route snapshots, and empty map catalogs" -Action {
   Invoke-NativeCommand -Executable "node" -Arguments @("tests/frontend-reliability.cjs") -Operation "Frontend reliability tests"
 }
-foreach ($reliabilityScript in @("offline-kit-reliability.ps1", "offline-map-reliability.ps1", "operations-reliability.ps1")) {
+foreach ($reliabilityScript in @("backup-reliability.ps1", "offline-kit-reliability.ps1", "offline-map-reliability.ps1", "operations-reliability.ps1")) {
   Invoke-SuiteStep -Id ([IO.Path]::GetFileNameWithoutExtension($reliabilityScript)) -Description "isolated files and failure recovery" -Action {
     Invoke-NativeCommand -Executable $powerShellExecutable -Arguments @("-NoProfile", "-File", (Join-Path $PSScriptRoot $reliabilityScript)) -Operation $reliabilityScript
   }
@@ -122,6 +123,7 @@ if ($Profile -eq "recovery") {
     $script = Join-Path $root "scripts\test-offline-recovery.ps1"
     $arguments = @("-NoProfile", "-File", $script)
     if ($KitDirectory) { $arguments += @("-KitDirectory", $KitDirectory) }
+    if ($RecoveryContext) { $arguments += @("-RecoveryContext", $RecoveryContext) }
     Invoke-NativeCommand -Executable $powerShellExecutable -Arguments $arguments -Operation "Offline recovery drill"
   }
 }

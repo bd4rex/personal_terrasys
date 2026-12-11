@@ -43,6 +43,8 @@ function Copy-PayloadTree([string]$SourceDirectory, [string]$RelativeDirectory) 
   }
 }
 
+New-Item -ItemType Directory -Force -Path $OutputRoot | Out-Null
+New-Item -ItemType Directory -Path $target -ErrorAction Stop | Out-Null
 New-Item -ItemType Directory -Force -Path $payload, $dockerDirectory | Out-Null
 
 $outputDrive = [IO.Path]::GetPathRoot([IO.Path]::GetFullPath($OutputRoot))
@@ -58,8 +60,7 @@ if ($freeBytes -lt $estimatedBytes + 2GB) {
 }
 
 Write-Host "Creating a fresh personal-data recovery point..."
-& (Join-Path $PSScriptRoot "backup-terrasys.ps1") | Out-Host
-$latestBackup = Get-ChildItem -LiteralPath (Join-Path $root "backups") -Directory | Sort-Object Name -Descending | Select-Object -First 1
+$latestBackup = & (Join-Path $PSScriptRoot "backup-terrasys.ps1") -PassThru
 if (-not $latestBackup) { throw "No database backup is available for the offline kit." }
 
 Write-Host "Copying project and offline data..."
@@ -175,12 +176,10 @@ if ($IncludeOsmCartoIndex -and (Test-Path -LiteralPath $osmCartoManifest -PathTy
   }
 }
 
+$imageIds = $null
 if (-not $SkipDockerImages) {
   if (-not (Get-Command docker -ErrorAction SilentlyContinue)) { throw "Docker is required to export offline images." }
-  foreach ($image in $images) {
-    docker image inspect $image *> $null
-    Assert-NativeSuccess "Finding Docker image $image"
-  }
+  $imageIds = Get-TerraSysOfflineImageIds -Images $images
   Write-Host "Exporting Docker runtime, build, and verification images..."
   docker save --output (Join-Path $dockerDirectory "terrasys-images.tar") $images
   Assert-NativeSuccess "Exporting Docker images"
@@ -194,6 +193,7 @@ $kitInfo = [ordered]@{
   databaseBackup = $latestBackup.Name
   includesDockerImages = -not $SkipDockerImages
   dockerImages = $images
+  dockerImageIds = $imageIds
   regionPacks = $includedPacks
   operationalResources = @("overview-map", "weather", "nautical", "encyclopedia", "travel-guide", "tts")
   chinaPbf = "raw/osm/china/china-latest.osm.pbf"
@@ -209,7 +209,7 @@ Copy-Item -LiteralPath (Join-Path $root "scripts\restore-offline-kit.ps1") -Dest
 Copy-Item -LiteralPath (Join-Path $root "scripts\verify-offline-kit.ps1") -Destination (Join-Path $target "verify-offline-kit.ps1") -Force
 
 Write-Host "Hashing the complete offline kit..."
-$manifest = Get-ChildItem -LiteralPath $target -Recurse -File | Sort-Object FullName | ForEach-Object {
+$manifest = Get-ChildItem -LiteralPath $target -Recurse -File -Force | Sort-Object FullName | ForEach-Object {
   $hash = Get-FileHash -Algorithm SHA256 -LiteralPath $_.FullName
   [ordered]@{
     Path = $_.FullName.Substring($target.Length + 1).Replace('\', '/')

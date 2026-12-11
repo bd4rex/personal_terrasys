@@ -1,16 +1,23 @@
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import importlib.util
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
 from contextlib import contextmanager
+from datetime import datetime
+from io import BytesIO
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from fastapi.testclient import TestClient
+from PIL import Image
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -123,6 +130,30 @@ class IsolatedApiTests(IsolatedApiModule):
         self.assertEqual(self.import_gpx(b"<gpx>").status_code, 422)
         self.assertEqual(self.pool.transactions, 0)
 
+    def test_cancel_survives_worker_with_a_stale_queue_snapshot(self):
+        job = dict(id="queue-fixture", resourceId="weather", operation="weather", action="update",
+                   status="queued", cancelRequested=False, attempts=0, maxAttempts=1,
+                   finishedAt=None, message="queued")
+        jobs = self.api.MAINTENANCE_ROOT / "jobs"
+        path = jobs / "queue-fixture.json"
+        self.api.write_json_file(path, job)
+        self.api.write_json_file(jobs.parent / "selected.fixture", job)
+        with patch.object(self.api, "maintenance_worker_state", return_value={"online": True, "schemaVersion": 2}):
+            self.assertEqual(self.client.delete("/maintenance/jobs/queue-fixture").status_code, 409)
+            self.assertFalse(path.with_suffix(".cancel").exists())
+        result = self.client.delete("/maintenance/jobs/queue-fixture")
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual(result.json()["status"], "cancelled")
+        self.assertEqual(self.api.maintenance_jobs()[0]["status"], "cancelled")
+        completed = subprocess.run(
+            ["pwsh", "-NoProfile", "-File", str(PROJECT_ROOT / "tests" / "worker-cancel.ps1"),
+             "-Fixture", str(jobs.parent)], capture_output=True, timeout=20,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertEqual(self.api.read_json_file(path)["status"], "cancelled")
+        self.assertEqual(self.client.delete("/maintenance/jobs/queue-fixture").status_code, 409)
+        self.assertFalse((jobs.parent / "launched").exists())
+
     def test_activation_journal_hides_current_pack_and_changes_cache_revision(self) -> None:
         with tempfile.TemporaryDirectory() as directory, patch.object(self.api, "MAP_PACK_ROOT", Path(directory)):
             root = Path(directory)
@@ -175,6 +206,146 @@ class IsolatedApiTests(IsolatedApiModule):
             self.assertFalse(state["installed"])
 
 
+class MediaTests(IsolatedApiModule):
+    def setUp(self):
+        root = Path(self.directory.name) / self._testMethodName
+        for name in ("MEDIA_ROOT", "EXPORT_ROOT", "MAINTENANCE_ROOT"):
+            path = root / name
+            path.mkdir(parents=True, exist_ok=True)
+            patcher = patch.object(self.api, name, path)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.client = TestClient(self.api.app, raise_server_exceptions=False)
+        self.addCleanup(self.client.close)
+        self.rows = []
+        self.fail_owner = False
+        self.block_commit = False
+        self.pool = MagicMock()
+        self.pool.connection.side_effect = self.connection
+        patcher = patch.object(self.api, "pool", self.pool)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        image = BytesIO()
+        Image.new("RGB", (1, 1)).save(image, "PNG")
+        self.content = image.getvalue()
+
+    @contextmanager
+    def connection(self):
+        pending = self.rows.copy()
+        def execute(sql, params=()):
+            stmt = " ".join(sql.split())
+            result = MagicMock()
+            result.fetchall.return_value = []
+            if stmt.startswith("INSERT INTO app.media"):
+                pending.append(dict(id=params[0], stored_path=params[4], byte_size=params[6], sha256=params[7]))
+            elif stmt.startswith("SELECT id FROM app.") and stmt.endswith("FOR UPDATE"):
+                result.fetchone.return_value = {"id": params[0]}
+            elif stmt.startswith(("DELETE FROM app.places", "DELETE FROM app.tracks")):
+                if self.fail_owner:
+                    raise RuntimeError("cannot delete parent")
+                pending.clear()  # ON DELETE CASCADE
+                result.fetchone.return_value = {"id": params[0]}
+            elif stmt.startswith("DELETE FROM app.media WHERE id="):
+                result.fetchone.return_value = pending.pop(next(i for i, row in enumerate(pending) if row["id"] == params[0]))
+            elif stmt.startswith("SELECT DISTINCT stored_path"):
+                result.fetchall.return_value = [row for row in pending if row["stored_path"] in params[0]]
+            elif stmt.startswith("SELECT stored_path FROM app.media") or "FROM app.media ORDER BY" in stmt:
+                result.fetchall.return_value = pending.copy()
+            elif not stmt.startswith(("LOCK TABLE", "SET TRANSACTION", "SELECT ")):
+                raise AssertionError(stmt)
+            return result
+        conn = MagicMock()
+        conn.execute.side_effect = execute
+        yield conn
+        if self.block_commit:
+            raise RuntimeError("commit failed")
+        self.rows = pending
+
+    def upload(self, name="fixture.png"):
+        return self.client.post("/media?place_id=p", files={"file": (name, self.content, "image/png")})
+
+    def test_owner_delete_and_failed_commit_keep_photos(self):
+        self.assertEqual(self.upload().status_code, 201)
+        photo = self.api.MEDIA_ROOT / self.rows[0]["stored_path"]
+        for owner in ("places", "tracks"):
+            for self.fail_owner, self.block_commit in ((True, False), (False, True)):
+                self.assertEqual(self.client.delete(f"/{owner}/p").status_code, 500)
+                self.assertEqual(photo.read_bytes(), self.content)
+                self.assertEqual(len(self.rows), 1)
+        self.fail_owner = self.block_commit = False
+        self.api.retry_media_cleanup()
+        self.assertTrue(photo.exists())
+        self.assertEqual(self.client.delete("/places/p").status_code, 200)
+        self.assertFalse(photo.exists())
+
+    def test_cleanup_retries_and_respects_physical_paths(self):
+        for name in ("one.png", "two.png", "third.gif"):
+            self.assertEqual(self.upload(name).status_code, 201)
+        a, b, c = self.rows
+        path = (self.api.MEDIA_ROOT / a["stored_path"]).resolve()
+        self.assertEqual(self.client.delete("/media/" + a["id"]).status_code, 200)
+        self.assertTrue(path.exists())
+        original = Path.unlink
+        def fail_photo(file, *args, **kwargs):
+            if file == path:
+                raise OSError("busy")
+            return original(file, *args, **kwargs)
+        with patch.object(Path, "unlink", fail_photo), self.assertLogs(level="ERROR"):
+            self.assertEqual(self.client.delete("/media/" + b["id"]).status_code, 200)
+        self.assertTrue(path.exists())
+        self.api.retry_media_cleanup()
+        self.assertFalse(path.exists())
+        self.assertTrue((self.api.MEDIA_ROOT / c["stored_path"]).exists())
+        self.assertEqual(self.client.delete("/media/" + c["id"]).status_code, 200)
+        self.assertFalse(list(self.api.MEDIA_ROOT.glob("*/*")))
+
+    def test_interrupted_upload_and_existing_corruption_are_repaired(self):
+        digest = hashlib.sha256(self.content).hexdigest()
+        path = self.api.MEDIA_ROOT / digest[:2] / (digest + ".png")
+        with patch.object(self.api.os, "fsync", side_effect=OSError("disk full")):
+            self.assertEqual(self.upload().status_code, 500)
+        self.assertFalse(list(path.parent.iterdir()))
+        self.assertEqual(self.rows, [])
+        for damaged in (self.content[:5], bytes(len(self.content))):
+            path.write_bytes(damaged)
+            self.assertEqual(self.upload().status_code, 201)
+            self.assertEqual(path.read_bytes(), self.content)
+
+    def test_archive_fails_closed_on_missing_or_corrupt_content(self):
+        self.assertEqual(self.upload().status_code, 201)
+        path = self.api.MEDIA_ROOT / self.rows[0]["stored_path"]
+        path.unlink()
+        for content in (None, bytes(len(self.content))):
+            if content is not None:
+                path.write_bytes(content)
+            self.assertEqual(self.client.get("/export/archive").status_code, 409)
+            self.assertFalse(list(self.api.EXPORT_ROOT.iterdir()))
+
+    def test_same_second_downloads_keep_separate_snapshots_until_sent(self):
+        self.assertEqual(self.upload().status_code, 201)
+        with patch.object(self.api, "datetime") as clock:
+            clock.now.return_value = datetime(2026, 12, 11)
+            first = self.api.export_personal_archive()
+            self.rows.clear()
+            second = self.api.export_personal_archive()
+        self.assertNotEqual(first.path, second.path)
+        self.assertEqual(first.filename, second.filename)
+        async def deliver(response):
+            data = bytearray()
+            async def send(message):
+                data.extend(message.get("body", b""))
+            await response({"type": "http", "method": "GET", "headers": []}, None, send)
+            return data
+        for response, count in ((first, 1), (second, 0)):
+            with zipfile.ZipFile(BytesIO(asyncio.run(deliver(response)))) as archive:
+                manifest = json.loads(archive.read("manifest.json"))
+                self.assertEqual(manifest["counts"]["media"], count)
+                self.assertEqual(len([p for p in archive.namelist() if p.startswith("media/")]), count)
+                for item in manifest["files"]:
+                    self.assertEqual(hashlib.sha256(archive.read(item["path"])).hexdigest(), item["sha256"])
+            self.assertFalse(response.path.exists())
+
+
 @unittest.skipUnless(os.environ.get("TERRASYS_TEST_DATABASE_URL"), "Requires an empty, disposable terrasys_reliability_test PostGIS database")
 class PostgisReliabilityTests(IsolatedApiModule):
     """Opt-in real SQL checks. Never falls back to the application's DATABASE_URL."""
@@ -218,6 +389,45 @@ class PostgisReliabilityTests(IsolatedApiModule):
         patcher = patch.object(self.api, "pool", Pool())
         patcher.start()
         self.addCleanup(patcher.stop)
+
+    def test_retry_lost_gpx_response_returns_original_ids(self):
+        client = TestClient(self.api.app)
+        self.addCleanup(client.close)
+
+        def post(content):
+            return client.post("/imports/gpx", headers={"Idempotency-Key": "retry-fixture"},
+                               files={"file": ("one.gpx", content, "application/gpx+xml")})
+
+        result = post(IsolatedApiTests.gpx())
+        self.assertEqual(result.status_code, 201, result.text)
+        self.assertEqual(post(IsolatedApiTests.gpx()).json(), result.json())
+        self.assertEqual(post(IsolatedApiTests.gpx(second_name="different")).status_code, 409)
+        self.assertEqual(self.connection.execute("SELECT count(*) AS n FROM app.tracks").fetchone()["n"], 2)
+        # Pre-009 backups recreate app but leave any later public table intact.
+        # Replaying the migration must discard receipts for missing tracks.
+        self.connection.execute("DELETE FROM app.tracks WHERE id=%s", [result.json()["created"][0]])
+        migration = PROJECT_ROOT / "services/postgis/migrations/009_gpx_import_receipts.sql"
+        self.connection.execute(migration.read_text(encoding="utf-8"))
+        self.assertFalse(self.connection.execute("SELECT 1 FROM public.terrasys_gpx_import_receipts").fetchone())
+
+    def test_real_cascade_failure_and_shared_media_cleanup(self) -> None:
+        place = self.api.create_place(self.api.PlaceInput(name="fixture", longitude=1, latitude=2))
+        track = self.api.insert_track(self.api.TrackInput(
+            name="owner", geometry={"type": "LineString", "coordinates": [[1, 2], [2, 3]]},
+        ))
+        image = BytesIO()
+        Image.new("RGB", (1, 1)).save(image, "PNG")
+        for owner in ((place["id"], None), (None, track)):
+            self.api.store_media(image.getvalue(), "test.png", "image/png", *owner, "")
+        path = self.api.MEDIA_ROOT / self.connection.execute("SELECT stored_path FROM app.media LIMIT 1").fetchone()["stored_path"]
+        with patch.object(self.api, "queue_media_cleanup", side_effect=OSError("out of space")):
+            with self.assertRaises(OSError):
+                self.api.delete_place(place["id"])
+        self.assertEqual(self.connection.execute("SELECT count(*) AS n FROM app.media").fetchone()["n"], 2)
+        self.api.delete_place(place["id"])
+        self.assertTrue(path.is_file())
+        self.api.delete_track(track)
+        self.assertFalse(path.exists())
 
     def test_create_and_update_track_store_ground_distance(self) -> None:
         track_id = self.api.insert_track(self.api.TrackInput(

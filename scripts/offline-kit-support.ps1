@@ -61,6 +61,19 @@ function Get-TerraSysOfflineKitImages {
   }
 }
 
+function Get-TerraSysOfflineImageIds {
+  param([Parameter(Mandatory = $true)][string[]]$Images)
+  $identities = [ordered]@{}
+  foreach ($image in $Images) {
+    $identity = docker image inspect --format '{{.Id}}' $image
+    if ($LASTEXITCODE -ne 0 -or $identity -notmatch '^sha256:[0-9a-f]{64}$') {
+      throw "Cannot resolve the local Docker image ID for $image."
+    }
+    $identities[$image] = [string]$identity
+  }
+  return $identities
+}
+
 function Copy-TerraSysOfflineProject {
   param([Parameter(Mandatory = $true)][string]$Root, [Parameter(Mandatory = $true)][string]$Destination)
   $contract = Get-TerraSysOfflineKitContract -Root $Root
