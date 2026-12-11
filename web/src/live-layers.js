@@ -191,8 +191,9 @@ export class LiveLayersModule {
     }
   }
 
-  ensureLayers() {
-    if (!this.map?.isStyleLoaded()) return;
+  ensureLayers(styleReady = false) {
+    // A style.load event permits additions even while existing sources are fetching tiles.
+    if (!this.map || (!styleReady && !this.map.isStyleLoaded())) return;
     if (!this.map.hasImage("live-aircraft-marker")) this.map.addImage("live-aircraft-marker", markerCanvas("aircraft"), { pixelRatio: 2 });
     if (!this.map.hasImage("live-vessel-marker")) this.map.addImage("live-vessel-marker", markerCanvas("vessel"), { pixelRatio: 2 });
     for (const definition of this.definitions) {
