@@ -19,6 +19,8 @@
     "scripts/verify-offline-kit.ps1",
     "scripts/offline-kit-support.ps1",
     "scripts/recovery-images.ps1",
+    "scripts/recovery-checks.ps1",
+    "scripts/shared-index-support.ps1",
     "scripts/test-offline-recovery.ps1",
     "scripts/offline-map-snapshot.ps1",
     "scripts/map-version-utils.ps1",

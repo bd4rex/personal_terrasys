@@ -11,6 +11,7 @@ param(
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 . (Join-Path $PSScriptRoot "catalog-utils.ps1")
+. (Join-Path $PSScriptRoot "map-version-utils.ps1")
 $catalog = Get-TerraSysExpandedCatalog -Root $root
 $pack = @($catalog.datasets) | Where-Object { $_.id -eq $PackId } | Select-Object -First 1
 if (-not $pack) { throw "Unknown region pack: $PackId" }
@@ -33,6 +34,8 @@ if ($stateFile -and (Test-Path -LiteralPath $stateFile -PathType Leaf)) {
   }
 }
 $sourceInfo = Get-Item -LiteralPath $source
+$sourceDigest = (Get-FileHash -Algorithm SHA256 -LiteralPath $source).Hash.ToLowerInvariant()
+$sourceVersion = Save-TerraSysMapSource $root $PackId $source $sourceDigest
 $productInfo = Get-Item -LiteralPath $product
 $supportingSources = if (Test-Path -LiteralPath $supportingSourceManifestPath -PathType Leaf) {
   Get-Content -Raw -LiteralPath $supportingSourceManifestPath | ConvertFrom-Json
@@ -46,9 +49,9 @@ $manifest = [ordered]@{
   generatedAt = $productInfo.LastWriteTimeUtc.ToString("o")
   members = @($pack.members | ForEach-Object { [ordered]@{ id = $_.id; name = $_.name } })
   source = [ordered]@{
-    file = ([string]$pack.sourceFile).Replace('\', '/')
+    file = $sourceVersion
     bytes = $sourceInfo.Length
-    sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $source).Hash.ToLowerInvariant()
+    sha256 = $sourceDigest
     sequenceNumber = $state.sequenceNumber
     updatedAt = $state.timestamp
     provider = [string]$pack.sourceProfile.provider

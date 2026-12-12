@@ -582,3 +582,135 @@ test("partial batch keeps failed selections, updates successes and notices fast 
   assert.equal(context.detectJobTransitions([{ id: "A", status: "succeeded" }, { id: "C", status: "succeeded" }]), true);
   assert.deepEqual(updates, ["A", "C"]);
 });
+
+test("metadata edits use the original point rather than zoom-dependent map geometry", async () => {
+  const { context, state, elements } = personalFixture();
+  loadFunctions(context, ["findFeature"]);
+  const original = [118.895741238, 32.052721912];
+  const places = [{ type: "Feature", properties: { id: "p", name: "A", version: 3 }, geometry: { coordinates: original } }];
+  state.places = { features: places };
+  context.refreshAfterWrite = async () => false;
+  const writes = [];
+  context.api = async (_, options) => writes.push(JSON.parse(options.body));
+  for (const coordinates of [[118.8954163, 32.0528988], original]) {
+    context.openPlaceDialog({ ...places[0], geometry: { coordinates } });
+    elements.placeNote.value = "changed";
+    await context.savePlace({ preventDefault: noop });
+  }
+  assert.deepEqual(writes.map((p) => [p.longitude, p.latitude]), [original, original]);
+  assert.ok(writes.every((p) => p.preserve_geometry));
+  state.places.features = [];
+  context.openPlaceDialog(places[0]);
+  assert.equal(elements.placeDialog.open, false);
+});
+
+test("late track save cannot close a replacement editor or its detail view", async () => {
+  const { context, state, elements } = personalFixture();
+  const first = deferred();
+  state.tracks = { features: ["A", "B"].map((id) => ({ properties: { id, version: 1 }, geometry: {} })) };
+  elements.trackDialog = { ...elements.placeDialog };
+  elements.trackName.focus = noop;
+  let closed = false;
+  Object.assign(context, { api: () => first.promise, closeMapFeatureDetail: () => { closed = true; }, refreshAfterWrite: noop });
+  loadFunctions(context, ["openTrackDialog", "saveTrack"]);
+  context.openTrackDialog(state.tracks.features[0]);
+  const saving = context.saveTrack({ preventDefault: noop });
+  elements.trackDialog.close();
+  context.openTrackDialog(state.tracks.features[1]);
+  elements.trackNote.value = "draft";
+  first.resolve({});
+  await saving;
+  assert.equal(elements.trackDialog.open, true);
+  assert.equal(elements.trackNote.value, "draft");
+  assert.equal(closed, false);
+});
+
+test("obsolete geolocation cannot replace a typed origin or enter route mode", () => {
+  const { context, state, elements } = routeFixture();
+  const callbacks = [];
+  const effects = [];
+  context.navigator = { geolocation: { getCurrentPosition: (ok, fail) => callbacks.push({ ok, fail }) } };
+  context.setMode = (mode) => effects.push(mode);
+  context.showToast = (message) => effects.push(message);
+  loadFunctions(context, ["useCurrentRouteLocation"]);
+  context.useCurrentRouteLocation();
+  elements.routeStartLabel.value = "manual";
+  context.editRouteLocation(0);
+  callbacks[0].ok({ coords: { longitude: 1, latitude: 2 } });
+  assert.equal(state.route.drafts[0], "manual");
+  context.useCurrentRouteLocation();
+  context.closeRoutePanel();
+  effects.length = 0;
+  callbacks[1].ok({ coords: { longitude: 1, latitude: 2 } });
+  callbacks[1].fail();
+  assert.deepEqual(effects, []);
+});
+
+test("photo timeouts cannot overwrite a newer load and a rejected verify has just one error", async () => {
+  const pending = deferred();
+  const messages = [];
+  const state = { detailRequestId: 1, mapPacks: [{ id: "pack" }] };
+  const elements = { detailMediaGrid: {} };
+  const context = vm.createContext({ state, elements, icons: noop, escapeHtml: String, api: () => pending.promise,
+    showToast: (message, error) => messages.push({ message, error }) });
+  loadFunctions(context, ["loadPersonalMedia", "queueMaintenanceJob", "verifyRegionPack"]);
+  state.selectedMapFeature = { feature: { properties: { id: "p" } } };
+  const old = context.loadPersonalMedia("place", "p");
+  context.api = async () => [{ id: "current", content_url: "new.jpg" }];
+  await context.loadPersonalMedia("place", "p");
+  pending.reject(new Error("stale"));
+  await old;
+  assert.match(elements.detailMediaGrid.innerHTML, /new.jpg/);
+  context.api = async () => { throw new Error("409"); };
+  await context.verifyRegionPack("pack");
+  assert.equal(messages.length, 1);
+  assert.ok(messages[0].error);
+});
+
+test("elevation gaps break the curve and only real zeros enter the range", () => {
+  let paths = 0;
+  const canvas = new Proxy({ beginPath: () => { paths++; } }, { get: (obj, key) => obj[key] || noop });
+  const elements = { routeProfileSection: {}, routeElevationRange: {}, routeProfileCanvas: { width: 240, height: 120, getContext: () => canvas } };
+  const context = vm.createContext({ elements });
+  loadFunctions(context, ["drawRouteProfile"]);
+  const draw = (heights) => context.drawRouteProfile(heights.map((elevation_m, distance_m) => ({ elevation_m, distance_m })));
+  draw([null, null]);
+  assert.ok(elements.routeProfileSection.hidden);
+  draw([1500, 1550, null, 1650, 1700]);
+  assert.equal(elements.routeElevationRange.textContent, "1500–1700 m");
+  assert.equal(paths, 2);
+  draw([0, 12]);
+  assert.equal(elements.routeElevationRange.textContent, "0–12 m");
+});
+
+test("terrain revision switches both map protocols once without reloading the editor", async () => {
+  const changes = [], removed = [];
+  const state = {
+    elevationRevision: "a", terrainDemSource: { sharedDemProtocolId: "old-dem", contourProtocolId: "old-lines" },
+    map: { getSource: (id) => ({ setTiles: (tiles) => changes.push([id, ...tiles]) }) }
+  };
+  const context = vm.createContext({
+    state, maplibregl: { removeProtocol: (id) => removed.push(id) },
+    createTerrainDemSource: (version) => ({ manager: { loaded: Promise.resolve() },
+      sharedDemProtocolUrl: "dem-" + version, contourProtocolUrl: () => "lines-" + version })
+  });
+  loadFunctions(context, ["terrainContourUrl", "refreshTerrainSource"]);
+  for (const version of ["a", "b", "b"]) await context.refreshTerrainSource(version);
+  assert.deepEqual(changes, [["terrain-dem", "dem-b"], ["terrain-contours", "lines-b"]]);
+  assert.deepEqual(removed, ["old-dem", "old-lines"]);
+});
+
+test("local inventory completion cannot acknowledge an outstanding upstream check", async () => {
+  const source = fs.readFileSync(path.join(__dirname, "../web/src/resources.js"), "utf8");
+  const notices = [];
+  const replies = [
+    { generatedAt: "local", upstream: { checkedAt: "before" } },
+    { generatedAt: "upstream", upstream: { checkedAt: "after" } }
+  ];
+  const context = vm.createContext({ state: {}, setTimeout: (resolve) => resolve(), render: noop,
+    api: async () => replies.shift(), showNotice: (notice) => notices.push(notice) });
+  vm.runInContext(source.slice(source.indexOf("async function watchInventoryRefresh"), source.indexOf("async function refresh(")), context);
+  await context.watchInventoryRefresh("old", { previousCheck: "before" });
+  assert.equal(context.state.inventory.generatedAt, "upstream");
+  assert.deepEqual(notices, ["上游版本检查完成"]);
+});

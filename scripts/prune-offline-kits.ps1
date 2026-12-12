@@ -14,7 +14,7 @@ $rootPrefix = $resolvedRoot + [IO.Path]::DirectorySeparatorChar
 $lock = [IO.File]::Open((Join-Path $resolvedRoot '.retention.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
 try {
 $directories = @(Get-ChildItem -LiteralPath $resolvedRoot -Directory -Force | Where-Object { -not $_.Name.StartsWith('.') })
-$full = [Collections.Generic.HashSet[string]]::new()
+$capabilitySets = @{}
 $valid = @($directories | Where-Object {
   if ($_.Name.EndsWith(".failed", [StringComparison]::OrdinalIgnoreCase)) { return $false }
   $manifestPath = Join-Path $_.FullName "manifest.json"
@@ -26,12 +26,9 @@ $valid = @($directories | Where-Object {
     if ($verification.status -ne "verified" -or
         $verification.manifestSha256 -ne (Get-FileHash -Algorithm SHA256 -LiteralPath $manifestPath).Hash.ToLowerInvariant()) { return $false }
     if (-not $verification.PSObject.Properties['rebuildReady']) { return $false }
-    if ($verification.rebuildReady) {
-      [void]$full.Add($_.FullName)
-    } elseif (Test-Path -LiteralPath (Join-Path $_.FullName 'docker/terrasys-images.tar') -PathType Leaf) {
-      # Receipts from older kits may not classify their archived images.
-      return $false
-    }
+    # Unclassified historical receipts cannot authorize deletion or replacement.
+    if (-not $verification.PSObject.Properties['capabilities'] -or -not $verification.capabilities) { return $false }
+    $capabilitySets[$_.FullName] = @($verification.capabilities)
     return $true
   }
   catch { return $false }
@@ -40,17 +37,26 @@ $valid = @($directories | Where-Object {
 if ($valid.Count -lt 1) { throw "Refusing to prune offline kits because no verified kit was found." }
 $remove = New-Object System.Collections.Generic.List[IO.DirectoryInfo]
 $retain = @($valid | Select-Object -First ([math]::Max(1, $Keep)))
-$complete = @($valid | Where-Object { $full.Contains($_.FullName) })
-if ($complete.Count -gt 0) {
-  $retain += $complete[0]
-  # A stale receipt alone must never authorize removal of another complete kit.
-  if ($complete.Count -gt 1) {
-    $check = & (Join-Path $PSScriptRoot 'verify-offline-kit.ps1') -KitDirectory $complete[0].FullName -NoReceipt
-    if (-not $check.RebuildReady) { throw 'No verified replacement for the previous complete kit.' }
-  }
-}
+$checkedReplacements = @{}
 foreach ($directory in $valid) {
-  if ($retain.FullName -notcontains $directory.FullName) { $remove.Add($directory) }
+  if ($retain.FullName -contains $directory.FullName) { continue }
+  $needed = $capabilitySets[$directory.FullName]
+  $replacement = $null
+  foreach ($candidate in $retain) {
+    $provided = $capabilitySets[$candidate.FullName]
+    if (@($needed | Where-Object { $_ -notin $provided }).Count -eq 0) { $replacement = $candidate; break }
+  }
+  if (-not $replacement) {
+    $retain += $directory
+    continue
+  }
+  if (-not $checkedReplacements.ContainsKey($replacement.FullName)) {
+    $check = & (Join-Path $PSScriptRoot 'verify-offline-kit.ps1') -KitDirectory $replacement.FullName -NoReceipt
+    $checkedReplacements[$replacement.FullName] = $check
+  }
+  $check = $checkedReplacements[$replacement.FullName]
+  if (@($needed | Where-Object { $_ -notin $check.Capabilities }).Count) { throw 'Replacement lacks previously archived capabilities.' }
+  $remove.Add($directory)
 }
 if (-not $KeepFailed) {
   foreach ($directory in @($directories | Where-Object { $_.Name.EndsWith(".failed", [StringComparison]::OrdinalIgnoreCase) })) { $remove.Add($directory) }

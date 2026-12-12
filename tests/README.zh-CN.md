@@ -24,7 +24,7 @@ pwsh -NoProfile -File ./tests/run-suite.ps1 -Profile recovery -RecoveryContext t
 
 所有 profile 也会执行确定性的可靠性测试：标准 MCP 子进程、真实 FastAPI 请求与事务夹具、前端延迟响应、缓存/AIS 生命周期、离线项目复制和地图/恢复故障注入。测试只使用临时目录与模拟 Docker 命令，不操作个人数据库或已安装地图。需要 Python 3.11+、Node.js 20+ 和 PowerShell 7。请在虚拟环境执行 `python -m pip install -r tests/requirements.txt`，必要时通过 `-PythonExecutable` 指定其 Python 路径。
 
-真实 PostGIS 测试仅在显式设置 `TERRASYS_TEST_DATABASE_URL` 时运行，并强制要求空的专用数据库 `terrasys_reliability_test`。不得使用个人数据库。CI 在独立 Linux job 中提供一次性测试库；本机缺少该环境时，这 5 项 SQL 测试会明确显示 skipped，其余可靠性检查不需要 Docker。
+真实 PostGIS 测试仅在显式设置 `TERRASYS_TEST_DATABASE_URL` 时运行，并强制要求空的专用数据库 `terrasys_reliability_test`。不得使用个人数据库。CI 在独立 Linux job 中提供一次性测试库；本机缺少该环境时，这些 SQL 测试会明确显示 skipped，其余可靠性检查不需要 Docker。
 
 完整恢复演练需要同机空白 Docker 引擎，须能按原路径挂载恢复包和工作目录。演练会加载归档、禁止拉取并核对镜像 ID。已有镜像的主机可单独执行数据演练，详见[恢复指南](../docs/OFFLINE_RECOVERY.zh-CN.md)。
 

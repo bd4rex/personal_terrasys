@@ -82,7 +82,7 @@ function Copy-TerraSysOfflineProject {
     $source = Join-Path $Root $directory
     if (-not (Test-Path -LiteralPath $source -PathType Container)) { throw "Required project directory is missing: $directory" }
     foreach ($file in Get-ChildItem -LiteralPath $source -Recurse -File -Force) {
-      if ($file.Name -eq ".env" -or $file.Extension -eq ".pyc" -or $file.FullName -match '[\\/]__pycache__[\\/]') { continue }
+      if ($file.Name -eq ".env" -or $file.Name -like ".env.*.tmp" -or $file.Extension -eq ".pyc" -or $file.FullName -match '[\\/]__pycache__[\\/]') { continue }
       $relative = Join-Path $directory $file.FullName.Substring($source.Length + 1)
       $files.Add([pscustomobject]@{ Source = $file.FullName; Relative = $relative })
     }
@@ -103,6 +103,47 @@ function Copy-TerraSysOfflineProject {
   foreach ($relative in $contract.requiredFiles) {
     if (-not (Test-Path -LiteralPath (Join-Path $Destination $relative) -PathType Leaf)) {
       throw "Required offline project file was not copied: $relative"
+    }
+  }
+}
+
+function Export-TerraSysDatabaseVolume {
+  param([string]$Container, [string]$Volume, [string]$Directory, [string]$Archive)
+  function Get-SnapshotContainerState {
+    $state = docker inspect --format '{{json .State}}' $Container
+    if ($LASTEXITCODE -ne 0 -or -not $state) { throw "Cannot inspect $Container for snapshot." }
+    return ($state -join '') | ConvertFrom-Json
+  }
+  $before = Get-SnapshotContainerState
+  if ($before.Status -notin @('running', 'exited') -or $before.Paused) { throw "Cannot snapshot $Container in state $($before.Status)." }
+  $stopped = $false
+  try {
+    if ($before.Running) {
+      docker stop --time 120 $Container | Out-Null
+      if ($LASTEXITCODE -ne 0) { throw "Could not stop $Container. Snapshot aborted." }
+      $stopped = $true
+    }
+    $after = Get-SnapshotContainerState
+    if ($after.Running -or $after.Status -ne 'exited' -or $after.ExitCode -in @(137, 139) -or $after.OOMKilled) {
+      throw "$Container did not stop cleanly. Snapshot aborted."
+    }
+    docker run --rm -v "${Volume}:/source:ro" -v "${Directory}:/backup" `
+      postgis/postgis@sha256:1d95a92144c40198b46908fd92ac365e85d35eaf31bfc36f06c2c09a090c0538 `
+      tar -C /source -czf "/backup/$Archive" .
+    if ($LASTEXITCODE -ne 0) { throw "Archiving $Container failed." }
+    $final = Get-SnapshotContainerState
+    if ($final.Running -or $final.FinishedAt -ne $after.FinishedAt) { throw "$Container restarted during snapshot." }
+  }
+  finally {
+    if ($stopped) {
+      docker start $Container | Out-Null
+      if ($LASTEXITCODE -ne 0) { throw "Could not restart $Container after snapshot." }
+      for ($attempt = 0; $attempt -lt 120; $attempt++) {
+        $state = Get-SnapshotContainerState
+        if ($state.Running -and (-not $state.PSObject.Properties['Health'] -or $state.Health.Status -eq 'healthy')) { break }
+        Start-Sleep -Seconds 5
+      }
+      if ($attempt -ge 120) { throw "$Container did not recover after snapshot." }
     }
   }
 }

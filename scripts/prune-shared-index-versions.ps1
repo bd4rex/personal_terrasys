@@ -6,6 +6,9 @@ param(
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 $statePath = Join-Path $root "data\maintenance\shared-index-state.json"
+if (Test-Path -LiteralPath (Join-Path $root 'data/maintenance/shared-index-switch.json')) {
+  throw 'Complete shared index recovery before pruning versions.'
+}
 $routingRoot = [IO.Path]::GetFullPath((Join-Path $root "products\routing"))
 $versionsRoot = Join-Path $routingRoot "versions"
 $utf8 = New-Object Text.UTF8Encoding($false)

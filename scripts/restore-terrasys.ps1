@@ -7,6 +7,7 @@ param(
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 . (Join-Path $PSScriptRoot "map-version-utils.ps1")
+. (Join-Path $PSScriptRoot 'recovery-checks.ps1')
 $recoveryRoot = Join-Path $root "data\restore-recovery"
 $recoveryState = Join-Path $recoveryRoot 'active.json'
 $mediaRoot = Join-Path $root "data\media"
@@ -219,6 +220,7 @@ try {
     throw "Restoring PostgreSQL failed with exit code $restoreExit."
   }
   & (Join-Path $PSScriptRoot "migrate-terrasys.ps1")
+  $null = Assert-TerraSysRestoredMedia -Container terrasys-postgis -MediaRoot $mediaRoot
   Remove-Item -LiteralPath $recoveryState -Force
   docker compose up -d --force-recreate api martin web | Out-Host
   Assert-NativeSuccess "Restarting API, Martin, and web"

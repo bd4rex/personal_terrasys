@@ -5,7 +5,9 @@ param(
 
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
-. (Join-Path $PSScriptRoot "map-version-utils.ps1")
+. (Join-Path $PSScriptRoot "shared-index-support.ps1")
+. (Join-Path $PSScriptRoot 'recovery-checks.ps1')
+Assert-TerraSysRestoreComplete $root
 $maintenanceRoot = Join-Path $root "data\maintenance"
 $jobsRoot = Join-Path $maintenanceRoot "jobs"
 $logsRoot = Join-Path $maintenanceRoot "logs"
@@ -43,7 +45,7 @@ function Set-ObjectProperty {
 function Write-WorkerState {
   param([string]$Status = "running", [string]$CurrentJobId = "")
   Write-JsonFile -Path $workerPath -Value ([ordered]@{
-    schemaVersion = 3
+    schemaVersion = 4
     status = $Status
     pid = $PID
     heartbeatAt = [DateTimeOffset]::Now.ToString("o")
@@ -86,13 +88,33 @@ function Restore-InterruptedJobs {
     $job = Read-JsonFile -Path $path.FullName
     if (-not $job -or $job.status -ne "running") { continue }
     Stop-JobCandidates -JobId ([string]$job.id)
+    $resultPath = Join-Path $logsRoot "$($job.id).result.json"
+    $receipt = Read-JsonFile $resultPath
+    $committed = $receipt -and $receipt.succeeded -and $receipt.exitCode -eq 0
+    if ($job.operation -eq 'shared-capabilities') {
+      $indexState = Read-JsonFile (Join-Path $maintenanceRoot 'shared-index-state.json')
+      if ($indexState -and $indexState.jobId -and $indexState.jobId -eq $job.id) { $committed = $true }
+    }
+    if ($job.action -eq 'rollback' -and $job.targetManifestSha256) {
+      $active = Join-Path $root "products/tiles/pmtiles/$($job.resourceId).manifest.json"
+      $committed = (Test-Path -LiteralPath $active -PathType Leaf) -and (Get-FileHash -LiteralPath $active).Hash -eq $job.targetManifestSha256
+    }
+    if ($committed) {
+      Complete-MaintenanceSuccess $job
+      Set-ObjectProperty $job 'finishedAt' ([DateTimeOffset]::Now.ToString('o'))
+      Write-JsonFile $path.FullName $job
+      Remove-Item -LiteralPath $resultPath -Force -ErrorAction SilentlyContinue
+      Invalidate-ResourceInventory
+      continue
+    }
     if (Test-JobCancellation $path.FullName $job) {
       Complete-QueuedCancellation $path.FullName $job
       continue
     }
-    if ($job.operation -eq "shared-capabilities") {
+    if ($job.operation -eq "shared-capabilities" -or ($job.action -eq 'rollback' -and -not $job.targetManifestSha256) -or
+        ($job.maxAttempts -and [int]$job.attempts -ge [int]$job.maxAttempts)) {
       Set-ObjectProperty -Value $job -Name "status" -PropertyValue "failed"
-      Set-ObjectProperty -Value $job -Name "message" -PropertyValue "后台候选构建被系统中断；当前地图未切换，请检查后手动重试"
+      Set-ObjectProperty -Value $job -Name "message" -PropertyValue "任务被中断，未确认最终状态，请核对当前版本后再试"
       Set-ObjectProperty -Value $job -Name "finishedAt" -PropertyValue ([DateTimeOffset]::Now.ToString("o"))
       Set-ObjectProperty -Value $job -Name "exitCode" -PropertyValue 1
     }
@@ -188,7 +210,17 @@ function Stop-JobCandidates {
     $containers = @(docker ps -aq --filter "label=terrasys.maintenance-job=$JobId" 2>$null)
     if ($containers.Count) { docker rm -f @containers *> $null }
     $volumes = @(docker volume ls -q --filter "label=terrasys.maintenance-job=$JobId" 2>$null)
-    $mountedVolumes = @()
+    if (Test-Path -LiteralPath (Join-Path $maintenanceRoot 'shared-index-switch.json')) { return }
+    $mountedVolumes = @('services_terrasys_nominatim_data', 'terrasys_osm_carto_data')
+    $envPath = Join-Path $root 'services/.env'
+    if (-not (Test-Path -LiteralPath $envPath)) { return }
+    foreach ($line in Get-Content -LiteralPath $envPath) {
+      if ($line -match '^\s*(NOMINATIM_VOLUME_NAME|OSM_CARTO_VOLUME_NAME)\s*=(.*)$') {
+        $mountedVolumes += $matches[2].Trim().Trim('"', "'")
+      }
+    }
+    $state = Read-JsonFile (Join-Path $maintenanceRoot 'shared-index-state.json')
+    if ($state) { $mountedVolumes += @($state.active.nominatimVolume, $state.previous.nominatimVolume) }
     foreach ($container in @(docker ps -aq 2>$null)) {
       $mountedVolumes += @(docker inspect --format '{{range .Mounts}}{{if eq .Type "volume"}}{{println .Name}}{{end}}{{end}}' $container 2>$null)
     }
@@ -303,6 +335,10 @@ function Get-JobCommand {
         default { "Update" }
       }
       $parameters = [ordered]@{ Action = $action; PackId = [string]$Job.resourceId; MaintenanceJobId = [string]$Job.id }
+      if ($action -eq 'Rollback') {
+        if (-not $Job.targetManifestSha256) { throw 'Legacy rollback has no pinned target. Submit a new rollback request.' }
+        $parameters.TargetManifestSha256 = [string]$Job.targetManifestSha256
+      }
       if ($action -eq "Remove") { $parameters.ConfirmRemove = $true }
       return [pscustomobject]@{ Script = (Join-Path $PSScriptRoot "region-pack.ps1"); Parameters = $parameters }
     }
@@ -319,6 +355,20 @@ function Get-JobCommand {
   }
 }
 
+function Complete-MaintenanceSuccess([object]$Job) {
+  Set-ObjectProperty $Job 'status' 'succeeded'
+  Set-ObjectProperty $Job 'message' '任务完成'
+  Set-ObjectProperty $Job 'exitCode' 0
+  Set-ObjectProperty $Job 'nextAttemptAt' $null
+  if ($Job.operation -eq "region-pack" -and $Job.action -in @("build", "remove")) {
+    Reset-PackPreference -PackId ([string]$Job.resourceId)
+  }
+  if ($Job.operation -eq "region-pack" -and $Job.action -in @("build", "update", "rebuild", "remove", "rollback")) {
+    Add-RegionFollowUpJobs -PackId ([string]$Job.resourceId)
+  }
+  if ($Job.automatic) { Set-ScheduleSuccess -ResourceId ([string]$Job.resourceId) }
+}
+
 function Invoke-MaintenanceJob {
   param([IO.FileInfo]$JobFile, [object]$Job)
   # Selection can be stale by the time this worker claims a queued job.
@@ -333,6 +383,7 @@ function Invoke-MaintenanceJob {
   $errorPath = Join-Path $logsRoot "$jobId.error.log"
   $invocationPath = Join-Path $logsRoot "$jobId.invocation.json"
   $resultPath = Join-Path $logsRoot "$jobId.result.json"
+  Remove-Item -LiteralPath $resultPath -Force -ErrorAction SilentlyContinue
   $attempts = [int]$Job.attempts + 1
   Set-ObjectProperty -Value $Job -Name "attempts" -PropertyValue $attempts
   Set-ObjectProperty -Value $Job -Name "status" -PropertyValue "running"
@@ -373,13 +424,15 @@ function Invoke-MaintenanceJob {
     $process = Start-Process @processStart
     while (-not $process.HasExited) {
       $latestJob = Read-JsonFile -Path $JobFile.FullName
-      if (Test-JobCancellation $JobFile.FullName $latestJob) {
+      # Once the switch journal exists, defer cancellation until commit/rollback.
+      $switching = $Job.operation -eq 'shared-capabilities' -and (Test-Path -LiteralPath (Join-Path $maintenanceRoot 'shared-index-switch.json'))
+      if (-not $switching -and (Test-JobCancellation $JobFile.FullName $latestJob)) {
         $cancelled = $true
         Stop-ProcessTree -ProcessId $process.Id
         Stop-JobCandidates -JobId $jobId
         throw "任务已由用户取消"
       }
-      if (Test-Path -LiteralPath $stopPath -PathType Leaf) {
+      if (-not $switching -and (Test-Path -LiteralPath $stopPath -PathType Leaf)) {
         Stop-ProcessTree -ProcessId $process.Id
         Stop-JobCandidates -JobId $jobId
         throw "维护服务已停止，任务被中断"
@@ -397,19 +450,7 @@ function Invoke-MaintenanceJob {
       $errorMessage = if ($result.error) { [string]$result.error } elseif (Test-Path -LiteralPath $errorPath) { (Get-Content -LiteralPath $errorPath -Tail 3) -join " " } else { "脚本返回非零状态" }
       throw "退出码 ${exitCode}：$errorMessage"
     }
-    Set-ObjectProperty -Value $Job -Name "status" -PropertyValue "succeeded"
-    Set-ObjectProperty -Value $Job -Name "message" -PropertyValue "任务完成"
-    Set-ObjectProperty -Value $Job -Name "exitCode" -PropertyValue 0
-    Set-ObjectProperty -Value $Job -Name "nextAttemptAt" -PropertyValue $null
-    if ($Job.operation -eq "region-pack" -and $Job.action -in @("build", "remove")) {
-      Reset-PackPreference -PackId ([string]$Job.resourceId)
-    }
-    if ($Job.operation -eq "region-pack" -and $Job.action -in @("build", "update", "rebuild", "remove")) {
-      Add-RegionFollowUpJobs -PackId ([string]$Job.resourceId)
-    }
-    # Keep the last complete inventory readable while the UI starts a fresh
-    # background scan after observing this job transition.
-    if ($Job.automatic) { Set-ScheduleSuccess -ResourceId ([string]$Job.resourceId) }
+    Complete-MaintenanceSuccess $Job
   }
   catch {
     $maxAttempts = if ($Job.maxAttempts) { [int]$Job.maxAttempts } else { 1 }
@@ -439,8 +480,10 @@ function Invoke-MaintenanceJob {
         Set-ObjectProperty -Value $Job -Name "exitCode" -PropertyValue 1
       }
     }
+    if ($Job.operation -eq 'shared-capabilities') {
+      Repair-TerraSysIndexSwitch -Root $root -ReconcileServices
+    }
     Remove-Item -LiteralPath $invocationPath -Force -ErrorAction SilentlyContinue
-    Remove-Item -LiteralPath $resultPath -Force -ErrorAction SilentlyContinue
     if ($Job.status -eq 'queued' -and (Test-JobCancellation $JobFile.FullName $Job)) {
       $Job.status = 'cancelled'
       $Job.message = '任务已取消'
@@ -449,6 +492,7 @@ function Invoke-MaintenanceJob {
     Set-ObjectProperty -Value $Job -Name "cancelRequested" -PropertyValue $false
     if ($Job.status -in @("failed", "cancelled")) { Remove-RegionStaging -Job $Job }
     Write-JsonFile -Path $JobFile.FullName -Value $Job
+    Remove-Item -LiteralPath $resultPath -Force -ErrorAction SilentlyContinue
     if ($Job.status -ne "queued") { Invalidate-ResourceInventory }
     Write-WorkerState
   }
@@ -480,6 +524,7 @@ if (-not $mutex.WaitOne(0)) { exit 0 }
 try {
   Write-WorkerState
   Repair-TerraSysMapActivations -ProductRoot (Join-Path $root "products\tiles\pmtiles")
+  Repair-TerraSysIndexSwitch -Root $root -ReconcileServices
   Restore-InterruptedJobs
   Remove-ExpiredHistory
   $nextHistoryCleanup = [DateTimeOffset]::Now.AddHours(1)

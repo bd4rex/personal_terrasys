@@ -164,6 +164,14 @@ The China catalog contains 34 province-level units, and the global catalog conta
 
 To add a province, open it under Available and choose **Build**. Mainland builds reuse the local China snapshot and one cached boundary. Taiwan downloads and verifies its direct source when first built. To define a future country/state unit, extend `region-catalog.json` with a source profile and dataset rather than adding another combination pack. Uninstalled units are skipped by capability-source and offline-kit builds; partially installed units remain visible as repair work and never count as installed.
 
+### Map rollback and upgrades
+
+Restart the maintenance worker and rebuild the API image together after this upgrade. The worker reports schema version 4. Older workers cannot accept rollback tasks. Each queued rollback pins the previous manifest digest and checks the source PBF before switching. If a legacy PBF is missing, recover the matching file from backup or rebuild the pack. The worker schedules terrain, weather, nautical, Carto and shared-index updates after a rollback.
+
+Regional manifests now reference sources in `raw/osm/map-versions/<pack>/<sha256>.osm.pbf`. Keep those files with their maps. Existing source paths used by an installed version are migrated before the next replacement. A source archive can use additional disk space when hard links are unavailable.
+
+Shared-index activation publishes both settings in one replacement of `services/.env`. Keep `data/maintenance/shared-index-switch.json` and both sets of data until recovery completes. Normal startup reconciles the pointers against the last committed state. Cancellation during the switch waits for completion.
+
 ### Rebuild shared search and route indexes
 
 Adding a new region or changing an installed source hash marks the shared index as updateable:

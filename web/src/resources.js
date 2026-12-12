@@ -15,6 +15,8 @@ const state = {
   knownJobStates: new Map(),
   submittedJobs: new Set(),
   refreshPending: false,
+  upstreamPending: false,
+  upstreamRequest: null,
   submittingBatch: false,
   inventoryDirty: false,
   inventoryWatcher: null,
@@ -125,22 +127,30 @@ async function loadInventory() {
   }
 }
 
-async function watchInventoryRefresh(previousGeneratedAt) {
+async function watchInventoryRefresh(previousGeneratedAt, upstreamRequest = null) {
+  if (upstreamRequest) state.upstreamRequest = upstreamRequest;
   if (state.inventoryWatcher) return state.inventoryWatcher;
   state.inventoryWatcher = (async () => {
     for (let attempt = 0; attempt < 150; attempt += 1) {
       await new Promise((resolve) => setTimeout(resolve, 2000));
       try {
         const inventory = await api("/resources?cached=true");
-        if (inventory.generatedAt && inventory.generatedAt !== previousGeneratedAt) {
+        const pending = state.upstreamRequest;
+        const ready = pending
+          ? inventory.upstream?.checkedAt && inventory.upstream.checkedAt !== pending.previousCheck
+          : inventory.generatedAt && inventory.generatedAt !== previousGeneratedAt;
+        if (ready) {
+          state.upstreamRequest = null;
           state.inventory = inventory;
           state.inventoryDirty = false;
           render();
-          showNotice("本地资源状态已刷新");
+          showNotice(pending ? "上游版本检查完成" : "本地资源状态已刷新");
           return;
         }
       } catch {}
     }
+    showNotice(state.upstreamRequest ? "上游版本检查尚未完成，请稍后重试" : "本地资源状态刷新超时");
+    state.upstreamRequest = null;
   })().finally(() => {
     state.inventoryWatcher = null;
   });
@@ -149,7 +159,8 @@ async function watchInventoryRefresh(previousGeneratedAt) {
 
 async function refresh({ upstream = false, quiet = false, freshInventory = false } = {}) {
   if (state.refreshing) {
-    if (freshInventory) state.refreshPending = true;
+    if (freshInventory || upstream) state.refreshPending = true;
+    if (upstream) state.upstreamPending = true;
     if (!quiet) showNotice("资源信息正在加载，请稍候");
     return;
   }
@@ -162,7 +173,7 @@ async function refresh({ upstream = false, quiet = false, freshInventory = false
     showNotice(upstream ? "正在后台检查上游版本" : "正在后台盘点本地资源，现有页面可以继续使用");
   }
   try {
-    if (upstream) await api("/resources?check_upstream=true");
+    const upstreamStart = upstream ? await api("/resources?check_upstream=true") : null;
     const shouldRefreshInventory = freshInventory || state.inventoryDirty;
     const [packs, inventory, maintenance] = await Promise.all([
       api("/map-packs"),
@@ -188,10 +199,12 @@ async function refresh({ upstream = false, quiet = false, freshInventory = false
       }
     }
     render();
-    if (["refreshing", "stale-refreshing", "building"].includes(inventory.cache?.state)) {
+    if (upstream) {
+      watchInventoryRefresh(inventory.generatedAt, { previousCheck: upstreamStart.upstream?.checkedAt });
+    } else if (["refreshing", "stale-refreshing", "building"].includes(inventory.cache?.state)) {
       watchInventoryRefresh(inventory.generatedAt);
     } else if (!quiet) {
-      showNotice(upstream ? "上游版本检查完成" : "本地资源状态已刷新");
+      showNotice("本地资源状态已刷新");
     }
   } catch (error) {
     requestError(error);
@@ -204,7 +217,9 @@ async function refresh({ upstream = false, quiet = false, freshInventory = false
     icons();
     if (state.refreshPending) {
       state.refreshPending = false;
-      await refresh({ quiet: true, freshInventory: true });
+      const pendingUpstream = !!state.upstreamPending;
+      state.upstreamPending = false;
+      await refresh({ quiet: true, freshInventory: true, upstream: pendingUpstream });
     }
   }
 }
@@ -328,7 +343,7 @@ function renderVersions() {
           <button type="button" data-pack-action="verify" data-pack-id="${escapeHtml(pack.id)}" ${advancedActionsReady ? "" : "disabled"}><i data-lucide="shield-check"></i><span>校验完整性</span></button>
           <button type="button" data-pack-action="toggle" data-pack-id="${escapeHtml(pack.id)}"><i data-lucide="power"></i><span>${pack.enabled === false ? "启用地图包" : "停用地图包"}</span></button>
           <button type="button" data-pack-action="rebuild" data-pack-id="${escapeHtml(pack.id)}"><i data-lucide="hammer"></i><span>重新生成</span></button>
-          <button type="button" data-pack-action="rollback" data-pack-id="${escapeHtml(pack.id)}" ${pack.rollbackReady && advancedActionsReady ? "" : "disabled"}><i data-lucide="rotate-ccw"></i><span>回退并保留当前版</span></button>
+          <button type="button" data-pack-action="rollback" data-pack-id="${escapeHtml(pack.id)}" ${pack.rollbackReady && Number(state.maintenance?.worker?.schemaVersion || 0) >= 4 ? "" : "disabled"}><i data-lucide="rotate-ccw"></i><span>回退并保留当前版</span></button>
           <button type="button" data-pack-action="manifest" data-pack-id="${escapeHtml(pack.id)}"><i data-lucide="file-down"></i><span>导出清单</span></button>
           <button type="button" data-pack-action="browse" data-pack-id="${escapeHtml(pack.id)}" ${pack.enabled === false ? "disabled" : ""}><i data-lucide="map-pinned"></i><span>在地图中浏览</span></button>
           <button class="danger" type="button" data-pack-action="remove" data-pack-id="${escapeHtml(pack.id)}"><i data-lucide="trash-2"></i><span>受保护删除</span></button>

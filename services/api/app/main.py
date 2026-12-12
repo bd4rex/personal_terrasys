@@ -138,6 +138,9 @@ MAINTENANCE_ROOT.mkdir(parents=True, exist_ok=True)
 pool = ConnectionPool(DATABASE_URL, min_size=1, max_size=6, kwargs={"row_factory": dict_row})
 app = FastAPI(title="TerraSys Personal Data API", version="1.0.0", docs_url="/docs")
 RESOURCE_INVENTORY_REFRESH_LOCK = Lock()
+INVENTORY_SCHEDULER_LOCK = Lock()
+UPSTREAM_REFRESH_PENDING = False
+MAINTENANCE_ENQUEUE_LOCK = Lock()
 
 
 class LiveLayerSettingInput(BaseModel):
@@ -167,6 +170,10 @@ class PlaceInput(BaseModel):
     @classmethod
     def clean_collection_ids(cls, value: list[str]) -> list[str]:
         return list(dict.fromkeys(item.strip()[:100] for item in value if item.strip()))[:100]
+
+
+class PlaceUpdate(PlaceInput):
+    preserve_geometry: bool = False
 
 
 class CollectionInput(BaseModel):
@@ -860,8 +867,17 @@ def hgt_name(longitude: float, latitude: float) -> tuple[str, str]:
     return lat_part, f"{lat_part}{lon_part}.hgt"
 
 
+def elevation_revision() -> str:
+    # Sync publishes this manifest after installing the grids.
+    try:
+        info = (ELEVATION_ROOT / "elevation.manifest.json").stat()
+    except FileNotFoundError:
+        return "unpublished"
+    return f"{info.st_mtime_ns:x}-{info.st_size:x}-{info.st_ino:x}"
+
+
 @lru_cache(maxsize=12)
-def load_hgt(relative_name: str) -> tuple[int, array] | None:
+def load_hgt(relative_name: str, revision: str) -> tuple[int, array] | None:
     path = ELEVATION_ROOT / relative_name
     if not path.is_file():
         return None
@@ -877,7 +893,7 @@ def load_hgt(relative_name: str) -> tuple[int, array] | None:
 
 
 @lru_cache(maxsize=256)
-def resolve_hgt(folder: str, filename: str) -> str | None:
+def resolve_hgt(folder: str, filename: str, revision: str) -> str | None:
     for relative_name in (f"{folder}/{filename}", filename):
         if (ELEVATION_ROOT / relative_name).is_file():
             return relative_name
@@ -886,8 +902,9 @@ def resolve_hgt(folder: str, filename: str) -> str | None:
 
 def elevation_at(longitude: float, latitude: float) -> float | None:
     folder, filename = hgt_name(longitude, latitude)
-    relative_name = resolve_hgt(folder, filename)
-    loaded = load_hgt(relative_name) if relative_name else None
+    revision = elevation_revision()
+    relative_name = resolve_hgt(folder, filename, revision)
+    loaded = load_hgt(relative_name, revision) if relative_name else None
     if not loaded:
         return None
     side, samples = loaded
@@ -908,18 +925,18 @@ def route_profile(coordinates: list[list[float]], max_samples: int = 180) -> lis
         indexes.append(len(coordinates) - 1)
     profile: list[dict[str, float | None]] = []
     distance = 0.0
-    previous = coordinates[indexes[0]]
+    previous_index = 0
     for index in indexes:
         coordinate = coordinates[index]
-        if profile:
-            distance += haversine_meters(previous, coordinate)
+        for vertex in range(previous_index + 1, index + 1):
+            distance += haversine_meters(coordinates[vertex - 1], coordinates[vertex])
         profile.append(
             {
                 "distance_m": round(distance, 1),
                 "elevation_m": elevation_at(float(coordinate[0]), float(coordinate[1])),
             }
         )
-        previous = coordinate
+        previous_index = index
     return profile
 
 
@@ -987,13 +1004,13 @@ def terrain_tile_lock(z: int, x: int, y: int) -> Lock:
 
 
 @lru_cache(maxsize=8192)
-def tile_intersects_elevation(z: int, x: int, y: int) -> bool:
+def tile_intersects_elevation(z: int, x: int, y: int, revision: str) -> bool:
     west, north = tile_coordinate(z, x, y)
     east, south = tile_coordinate(z, x + 1, y + 1)
     for latitude_floor in range(math.floor(south), math.ceil(north)):
         for longitude_floor in range(math.floor(west), math.ceil(east)):
             folder, filename = hgt_name(longitude_floor + 0.5, latitude_floor + 0.5)
-            if resolve_hgt(folder, filename):
+            if resolve_hgt(folder, filename, revision):
                 return True
     return False
 
@@ -1005,7 +1022,7 @@ def empty_terrain_png() -> bytes:
     return output.getvalue()
 
 
-def render_terrain_pixels(z: int, x: int, y: int) -> bytes:
+def render_terrain_pixels(z: int, x: int, y: int, revision: str) -> bytes:
     longitudes = [tile_coordinate(z, x + (pixel_x + 0.5) / 256, y + 0.5 / 256)[0] for pixel_x in range(256)]
     latitudes = [tile_coordinate(z, x + 0.5 / 256, y + (pixel_y + 0.5) / 256)[1] for pixel_y in range(256)]
     longitude_floors = [math.floor(longitude) for longitude in longitudes]
@@ -1024,8 +1041,8 @@ def render_terrain_pixels(z: int, x: int, y: int) -> bytes:
             row_grids = {}
             for longitude_floor in unique_longitude_floors:
                 folder, filename = hgt_name(longitude_floor + 0.5, latitude_floor + 0.5)
-                relative_name = resolve_hgt(folder, filename)
-                row_grids[longitude_floor] = load_hgt(relative_name) if relative_name else None
+                relative_name = resolve_hgt(folder, filename, revision)
+                row_grids[longitude_floor] = load_hgt(relative_name, revision) if relative_name else None
 
         row_cache: dict[int, int] = {}
         for pixel_x, longitude_floor in enumerate(longitude_floors):
@@ -1065,7 +1082,7 @@ def capabilities() -> dict[str, Any]:
             "geocoder": {"available": shared_index_usable and upstream_available(NOMINATIM_URL, "/status"), "coverageComplete": scope["complete"], "scopeCurrent": scope["current"], "verified": scope["verified"], "missingPackIds": scope["missingPackIds"], "extraPackIds": scope["extraPackIds"]},
             "routing": {"available": shared_index_usable and upstream_available(VALHALLA_URL, "/status"), "coverageComplete": scope["complete"], "scopeCurrent": scope["current"], "verified": scope["verified"], "missingPackIds": scope["missingPackIds"], "extraPackIds": scope["extraPackIds"]},
             "encyclopedia": {"available": upstream_available(KIWIX_URL, "/wiki/")},
-            "elevation": {"available": elevation_files > 0, "files": elevation_files},
+            "elevation": {"available": elevation_files > 0, "files": elevation_files, "revision": elevation_revision()},
         },
     }
 
@@ -1171,16 +1188,17 @@ def elevation(
 def terrain_tile(z: int, x: int, y: int) -> Response:
     if z < 0 or z > 12 or x < 0 or y < 0 or x >= 2 ** z or y >= 2 ** z:
         raise HTTPException(status_code=404, detail="Terrain tile is outside the supported grid")
-    cache_path = TERRAIN_CACHE_ROOT / str(z) / str(x) / f"{y}.png"
+    revision = elevation_revision()
+    cache_path = TERRAIN_CACHE_ROOT / revision / str(z) / str(x) / f"{y}.png"
     if cache_path.is_file():
-        return FileResponse(cache_path, media_type="image/png", headers={"Cache-Control": "public, max-age=604800"})
+        return FileResponse(cache_path, media_type="image/png", headers={"Cache-Control": "no-cache"})
 
     with terrain_tile_lock(z, x, y):
         if cache_path.is_file():
-            return FileResponse(cache_path, media_type="image/png", headers={"Cache-Control": "public, max-age=604800"})
-        if tile_intersects_elevation(z, x, y):
+            return FileResponse(cache_path, media_type="image/png", headers={"Cache-Control": "no-cache"})
+        if tile_intersects_elevation(z, x, y, revision):
             output = BytesIO()
-            Image.frombytes("RGB", (256, 256), render_terrain_pixels(z, x, y)).save(output, format="PNG", compress_level=3)
+            Image.frombytes("RGB", (256, 256), render_terrain_pixels(z, x, y, revision)).save(output, format="PNG", compress_level=3)
             content = output.getvalue()
         else:
             content = empty_terrain_png()
@@ -1188,7 +1206,7 @@ def terrain_tile(z: int, x: int, y: int) -> Response:
         temporary_path = cache_path.with_suffix(f".{uuid.uuid4().hex}.tmp")
         temporary_path.write_bytes(content)
         temporary_path.replace(cache_path)
-    return Response(content=content, media_type="image/png", headers={"Cache-Control": "public, max-age=604800"})
+    return Response(content=content, media_type="image/png", headers={"Cache-Control": "no-cache"})
 
 
 @app.get("/emergency.geojson")
@@ -1760,8 +1778,11 @@ def map_pack_state(
     rollback_details_exists = bool(rollback_details_path and rollback_details_path.is_file())
     rollback_details_bytes = max(0, file_revision(rollback_details_path)[0]) if rollback_details_exists else 0
     rollback_artifacts = previous_product_exists or previous_manifest is not None or rollback_details_exists
+    rollback_source = previous_manifest.get("source", {}) if previous_manifest else {}
+    rollback_pbf = osm_catalog_file(str(rollback_source.get("file") or ""))
     rollback_ready = bool(
-        previous_product_exists
+        rollback_pbf and rollback_pbf.is_file() and rollback_source.get("sha256")
+        and previous_product_exists
         and previous_manifest is not None
         and rollback_details
         and rollback_details_exists
@@ -1783,7 +1804,6 @@ def map_pack_state(
             for path in (product_path, manifest_path, previous_product_path, previous_manifest_path, staged_product_path)
         ) or any(MAP_PACK_ROOT.glob(f"{dataset.get('id')}.swap-*"))
     rollback_product = previous_manifest.get("product", {}) if previous_manifest else {}
-    rollback_source = previous_manifest.get("source", {}) if previous_manifest else {}
     state = {
         "id": dataset.get("id"),
         "name": dataset.get("name"),
@@ -2044,6 +2064,7 @@ def build_map_pack_payload() -> dict[str, Any]:
     provinces = [pack for pack in packs if pack["kind"] == "province"]
     return {
         "activeDataset": catalog.get("activeDataset"),
+        "elevationRevision": elevation_revision(),
         "catalogVersion": catalog.get("version"),
         "installed": sum(1 for pack in packs if pack["installed"]),
         "provinceCount": len(provinces),
@@ -2076,6 +2097,7 @@ def map_pack_payload_revision() -> tuple[Any, ...]:
                 WORLD_REGION_SOURCE_OVERRIDES_PATH,
             )
         ),
+        elevation_revision(),
         file_revision(MAINTENANCE_ROOT / "upstream-state.json"),
         file_revision(OSM_CARTO_MANIFEST_PATH),
     )
@@ -2305,6 +2327,9 @@ def clear_cache(cache_id: str, confirm: str = Query(default="")) -> dict[str, An
     if cache_id == "resource-inventory":
         RESOURCE_INVENTORY_CACHE_PATH.unlink(missing_ok=True)
     else:
+        if cache_id == "terrain-tiles":
+            for cached in (load_hgt, resolve_hgt, tile_intersects_elevation):
+                cached.cache_clear()
         roots = {"terrain-tiles": TERRAIN_CACHE_ROOT, "build-temp": BUILD_CACHE_ROOT}
         root = roots.get(cache_id)
         if root is None:
@@ -2665,7 +2690,7 @@ def build_resource_inventory(check_upstream: bool = False) -> dict[str, Any]:
             "name": "资源",
             "items": [
                 {"id": "standard-maps", "name": "当前标准地图", "icon": "map", "bytes": current_map_usage["bytes"], "files": current_map_usage["files"], "status": "warning" if any(not pack["sizeMatches"] for pack in installed_packs) else "ready", "subtitle": f"{len(enabled_installed_packs)} 个启用 · {len(installed_packs) - len(enabled_installed_packs)} 个停用 · 清单尺寸已核对"},
-                {"id": "map-rollbacks", "name": "地图回退副本", "icon": "history", "bytes": rollback_map_usage["bytes"], "files": rollback_map_usage["files"], "status": "warning" if any(pack["rollbackArtifacts"] and (not pack["rollbackReady"] or not pack["rollbackSizeMatches"]) for pack in installed_packs) else ("ready" if rollback_map_usage["files"] else "missing"), "subtitle": "当前与上一版均含标准地图和丰富详情时才可回退"},
+                {"id": "map-rollbacks", "name": "地图回退副本", "icon": "history", "bytes": rollback_map_usage["bytes"], "files": rollback_map_usage["files"], "status": "warning" if any(pack["rollbackArtifacts"] and (not pack["rollbackReady"] or not pack["rollbackSizeMatches"]) for pack in installed_packs) else ("ready" if rollback_map_usage["files"] else "missing"), "subtitle": "回退目标须有标准地图、丰富详情和匹配的源文件"},
                 {"id": "map-build-staging", "name": "正在生成的地图", "icon": "loader-circle", "bytes": staged_map_usage["bytes"], "files": staged_map_usage["files"], "status": "warning" if staged_map_usage["files"] else "missing", "subtitle": "构建成功后原子替换，失败时可清理"},
                 {"id": "map-version-history", "name": "地图版本清单", "icon": "notebook-tabs", "bytes": version_history_usage["bytes"], "files": version_history_usage["files"], "status": "ready" if version_history_usage["files"] else "missing", "subtitle": "只保存来源、时间与哈希，不复制地图大文件"},
                 {"id": "other-map-products", "name": "未归类地图产物", "icon": "file-question", "bytes": other_map_usage["bytes"], "files": other_map_usage["files"], "status": "warning" if other_map_usage["files"] else "missing", "subtitle": "暂存、旧目录或没有有效清单的文件"},
@@ -2976,24 +3001,40 @@ def build_resource_inventory(check_upstream: bool = False) -> dict[str, Any]:
 
 
 def refresh_resource_inventory(check_upstream: bool = False) -> None:
-    try:
-        payload = build_resource_inventory(check_upstream=check_upstream)
-        if payload.get("resourceRevision") != resource_inventory_revision():
-            build_resource_inventory(check_upstream=check_upstream)
-    finally:
-        RESOURCE_INVENTORY_REFRESH_LOCK.release()
+    global UPSTREAM_REFRESH_PENDING
+    while True:
+        try:
+            payload = build_resource_inventory(check_upstream=check_upstream)
+            if payload.get("resourceRevision") != resource_inventory_revision():
+                build_resource_inventory(check_upstream=check_upstream)
+        except Exception:
+            logging.exception("Resource inventory refresh failed")
+        # Finish and hand off under one lock so a racing request cannot be lost.
+        with INVENTORY_SCHEDULER_LOCK:
+            if not UPSTREAM_REFRESH_PENDING:
+                RESOURCE_INVENTORY_REFRESH_LOCK.release()
+                return
+            UPSTREAM_REFRESH_PENDING = False
+            check_upstream = True
 
 
 def schedule_resource_inventory_refresh(check_upstream: bool = False) -> bool:
-    if not RESOURCE_INVENTORY_REFRESH_LOCK.acquire(blocking=False):
-        return False
-    Thread(
-        target=refresh_resource_inventory,
-        args=(check_upstream,),
-        name="resource-inventory-refresh",
-        daemon=True,
-    ).start()
-    return True
+    global UPSTREAM_REFRESH_PENDING
+    with INVENTORY_SCHEDULER_LOCK:
+        if not RESOURCE_INVENTORY_REFRESH_LOCK.acquire(blocking=False):
+            UPSTREAM_REFRESH_PENDING |= check_upstream
+            return check_upstream
+        try:
+            Thread(
+                target=refresh_resource_inventory,
+                args=(check_upstream,),
+                name="resource-inventory-refresh",
+                daemon=True,
+            ).start()
+        except Exception:
+            RESOURCE_INVENTORY_REFRESH_LOCK.release()
+            raise
+        return True
 
 
 @app.get("/resources")
@@ -3067,6 +3108,12 @@ def update_maintenance_settings(payload: MaintenanceSettingsInput) -> dict[str, 
 
 @app.post("/maintenance/jobs", status_code=202)
 def create_maintenance_job(payload: MaintenanceJobInput) -> dict[str, Any]:
+    # Serialize inspection of the previous version, deduplication and publication.
+    with MAINTENANCE_ENQUEUE_LOCK:
+        return enqueue_maintenance_job(payload)
+
+
+def enqueue_maintenance_job(payload: MaintenanceJobInput) -> dict[str, Any]:
     resource_id = payload.resourceId
     action = payload.action
     catalog = map_catalog()
@@ -3081,7 +3128,8 @@ def create_maintenance_job(payload: MaintenanceJobInput) -> dict[str, Any]:
             raise HTTPException(status_code=409, detail="Map pack is not installed")
         if action in {"rollback", "verify"}:
             worker = maintenance_worker_state()
-            if not worker.get("online") or int(worker.get("schemaVersion") or 0) < 2:
+            minimum_version = 4 if action == "rollback" else 2
+            if not worker.get("online") or int(worker.get("schemaVersion") or 0) < minimum_version:
                 raise HTTPException(status_code=409, detail="Maintenance worker must be restarted before this action is available")
         if action == "rollback" and not pack.get("rollbackReady"):
             raise HTTPException(status_code=409, detail="No complete rollback version is available")
@@ -3146,6 +3194,12 @@ def create_maintenance_job(payload: MaintenanceJobInput) -> dict[str, Any]:
         "exitCode": None,
         "logFile": f"logs/{job_id}.log",
     }
+    if action == "rollback":
+        target = MAP_PACK_ROOT / f"{resource_id}.previous.manifest.json"
+        try:
+            job["targetManifestSha256"] = sha256_file(target)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=409, detail="Rollback version changed") from exc
     write_json_file(MAINTENANCE_ROOT / "jobs" / f"{job_id}.json", job)
     return job
 
@@ -3447,7 +3501,7 @@ def create_place(payload: PlaceInput) -> dict[str, Any]:
 
 
 @app.put("/places/{place_id}")
-def update_place(place_id: str, payload: PlaceInput) -> dict[str, Any]:
+def update_place(place_id: str, payload: PlaceUpdate) -> dict[str, Any]:
     if payload.version is None:
         raise HTTPException(status_code=428, detail="The current place version is required")
     with pool.connection() as conn:
@@ -3455,12 +3509,12 @@ def update_place(place_id: str, payload: PlaceInput) -> dict[str, Any]:
             """
             UPDATE app.places
             SET name=%s, province=%s, category=%s, note=%s, tags=%s, rating=%s,
-                geom=ST_SetSRID(ST_MakePoint(%s, %s), 4326), sync_state='local'
+                geom=CASE WHEN %s THEN geom ELSE ST_SetSRID(ST_MakePoint(%s, %s), 4326) END, sync_state='local'
             WHERE id=%s AND version=%s
             RETURNING id, version
             """,
             [payload.name, payload.province, payload.category, payload.note, Jsonb(payload.tags),
-             payload.rating, payload.longitude, payload.latitude, place_id, payload.version],
+             payload.rating, payload.preserve_geometry, payload.longitude, payload.latitude, place_id, payload.version],
         ).fetchone()
         if row:
             replace_place_collections(conn, place_id, payload.collection_ids)
@@ -3770,8 +3824,15 @@ def store_media(
             )
         except ForeignKeyViolation as exc:
             raise HTTPException(status_code=422, detail="Media link target was not found") from exc
-        # Leave the insert uncommitted until a complete file is in place.
+        # Recovery rechecks references under the same transaction lock, even
+        # after an ambiguous commit or an upload sharing a content-addressed file.
+        pending = queue_media_cleanup([relative_path.as_posix()])
         publish_media(MEDIA_ROOT / relative_path, content, digest)
+    if pending:
+        try:
+            pending.unlink(missing_ok=True)
+        except OSError:
+            logging.warning("Upload receipt retained for recovery: %s", pending.name)
     return {"id": media_id, "sha256": digest, "captured_at": captured_at}
 
 

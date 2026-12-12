@@ -76,7 +76,7 @@ function Get-ReferenceIntegrity {
 
 if (-not (Test-Path -LiteralPath $snapshotHost)) {
   if ($buildMode -eq "direct") {
-    & (Join-Path $PSScriptRoot "download-region-source.ps1") -PackId $PackId
+    & (Join-Path $PSScriptRoot "download-region-source.ps1") -PackId $PackId -PackLockHeld
   }
   else {
     throw "Common source PBF is missing: $snapshotHost. Run download-osm.cmd first."
@@ -128,6 +128,7 @@ try {
       -ContainerPath $stagedContainer `
       -MaximumMissingReferences $maximumMissingReferences `
       -Label $PackId
+    Protect-TerraSysMapSources $root $PackId $sourceHost
     Move-Item -LiteralPath $sourceStaged -Destination $sourceHost -Force
   }
   else {
@@ -138,6 +139,7 @@ try {
       -Label $PackId
   }
 
+  if ($buildMode -eq 'direct') { Protect-TerraSysMapSources $root $PackId $sourceHost }
   & (Join-Path $PSScriptRoot "download-planetiler-sources.ps1")
 
   if (Test-Path -LiteralPath $outputStaged) { Remove-Item -LiteralPath $outputStaged -Force }

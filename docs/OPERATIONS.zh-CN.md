@@ -131,6 +131,14 @@ D:\TerraSys\region-pack.cmd Remove -PackId jiangsu -ConfirmRemove
 
 `Plan` 不改数据；`Verify` 比较 SHA256；`Build` 使用缓存源；`Update` 先刷新可信上游状态；`Remove` 只删除派生 PMTiles/manifest，保留源和边界。已达到当前源序列时再次更新会返回 `409`，需要重新生成时使用“重建”。
 
+### 地图回退和服务升级
+
+本次升级需重建 API 镜像并重启维护工作器。新工作器上报的协议版本为 4，旧工作器无法接收回退任务。回退任务在入队时锁定上一版清单摘要，在切换前核验源 PBF。旧版本缺少源文件时，应从备份中找回匹配的文件或重建地图包。工作器回退成功后会安排地形、天气、航海、Carto 和共享索引更新。
+
+区域清单开始引用 `raw/osm/map-versions/<pack>/<sha256>.osm.pbf` 中的源文件。请随地图保留这些文件。下次替换源文件前会迁移已安装版本使用的旧路径。文件系统不支持硬链接时，源文件归档会增加磁盘占用。
+
+共享索引切换会一次性更新 `services/.env` 中的两个配置项。恢复完成前保留 `data/maintenance/shared-index-switch.json` 和新旧两套数据。正常启动会依据最后一次提交的状态恢复配置，切换中的取消请求会等待切换结束。
+
 ### 重建共享搜索与路线索引
 
 ```powershell

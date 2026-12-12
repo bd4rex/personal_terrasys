@@ -103,6 +103,8 @@ const state = {
   refreshId: 0,
   searchIntent: 0,
   placeSession: null,
+  trackSession: null,
+  mediaRequestId: 0,
   importAttempt: null,
   resultMode: null,
   resultLabel: "",
@@ -1134,7 +1136,10 @@ function renderResourceManager() {
 }
 
 async function loadResourceInventory(checkUpstream = false) {
-  if (state.resourceLoading) return;
+  if (state.resourceLoading) {
+    if (checkUpstream) state.upstreamPending = true;
+    return;
+  }
   state.resourceLoading = true;
   renderResourceManager();
   try {
@@ -1157,6 +1162,10 @@ async function loadResourceInventory(checkUpstream = false) {
   } finally {
     state.resourceLoading = false;
     renderResourceManager();
+    if (state.upstreamPending) {
+      state.upstreamPending = false;
+      loadResourceInventory(true);
+    }
   }
 }
 
@@ -1184,6 +1193,7 @@ async function queueMaintenanceJob(resourceId, action = "update") {
     });
     showToast(`${job.label}已加入维护队列`);
     await loadMaintenanceStatus(true);
+    return job;
   } catch (error) {
     showToast(`无法启动维护任务：${error.message}`, true);
   }
@@ -1328,12 +1338,7 @@ function locateRegionPack(packId) {
 async function verifyRegionPack(packId) {
   const pack = state.mapPacks.find((item) => item.id === packId);
   if (!pack) return;
-  try {
-    await queueMaintenanceJob(packId, "verify");
-    showToast(`${pack.name}完整性校验已加入后台队列`);
-  } catch (error) {
-    showToast(error.message, true);
-  }
+  await queueMaintenanceJob(packId, "verify");
 }
 
 async function setRegionPackEnabled(packId, enabled) {
@@ -1678,10 +1683,13 @@ function relatedTracksForPlace(coordinate) {
 }
 
 async function loadPersonalMedia(targetKind, targetId, requestId = state.detailRequestId) {
+  const mediaRequestId = state.mediaRequestId = (state.mediaRequestId || 0) + 1;
+  const current = () => requestId === state.detailRequestId && mediaRequestId === state.mediaRequestId
+    && state.selectedMapFeature?.feature?.properties?.id === targetId;
   try {
     const parameter = targetKind === "track" ? "track_id" : "place_id";
     const media = await api(`/media?${parameter}=${encodeURIComponent(targetId)}`);
-    if (requestId !== state.detailRequestId || state.selectedMapFeature?.feature?.properties?.id !== targetId) return;
+    if (!current()) return;
     elements.detailMediaGrid.innerHTML = media.length
       ? media.map((item) => `
         <figure class="detail-media-item">
@@ -1693,11 +1701,14 @@ async function loadPersonalMedia(targetKind, targetId, requestId = state.detailR
       : '<div class="detail-media-empty">还没有照片</div>';
     icons();
   } catch (error) {
-    elements.detailMediaGrid.innerHTML = `<div class="detail-media-empty">${escapeHtml(error.message)}</div>`;
+    if (current()) elements.detailMediaGrid.innerHTML = `<div class="detail-media-empty">${escapeHtml(error.message)}</div>`;
   }
 }
 
-async function showPersonalPlaceDetail(feature) {
+async function showPersonalPlaceDetail(rendered) {
+  // MapLibre quantizes rendered positions. Only use the hit for its ID.
+  const feature = findFeature("place", rendered.properties?.id);
+  if (!feature) return showToast("点位记录已变更，请刷新后重试", true);
   closeRoutePanel();
   const requestId = ++state.detailRequestId;
   const props = feature.properties || {};
@@ -1852,10 +1863,10 @@ async function handleDetailMediaClick(event) {
   const button = event.target.closest("[data-media-delete]");
   if (!button || !["personal", "track"].includes(state.selectedMapFeature?.kind)) return;
   if (!window.confirm("删除这张照片？")) return;
+  const selected = state.selectedMapFeature;
   try {
     await api(`/media/${encodeURIComponent(button.dataset.mediaDelete)}`, { method: "DELETE" });
-    const selected = state.selectedMapFeature;
-    await loadPersonalMedia(selected.kind, selected.feature.properties.id);
+    if (state.selectedMapFeature === selected) await loadPersonalMedia(selected.kind, selected.feature.properties.id);
     await checkServices();
     showToast("照片已删除");
   } catch (error) {
@@ -2215,9 +2226,13 @@ function useCurrentRouteLocation() {
     showToast("当前浏览器没有定位能力", true);
     return;
   }
+  const requestId = ++state.route.locationSearchIds[0];
+  const current = () => !elements.routePanel.hidden && requestId === state.route.locationSearchIds[0];
   navigator.geolocation.getCurrentPosition(
-    (position) => setRouteLocation(0, [position.coords.longitude, position.coords.latitude], "当前位置"),
-    () => showToast("无法读取当前位置，请使用搜索或地图选择", true),
+    (position) => {
+      if (current()) setRouteLocation(0, [position.coords.longitude, position.coords.latitude], "当前位置");
+    },
+    () => { if (current()) showToast("无法读取当前位置，请使用搜索或地图选择", true); },
     { enableHighAccuracy: true, timeout: 10000, maximumAge: 60000 }
   );
 }
@@ -2231,7 +2246,8 @@ function formatRouteDuration(seconds) {
 }
 
 function drawRouteProfile(profile) {
-  const values = (profile || []).filter((item) => Number.isFinite(Number(item.elevation_m)));
+  const valid = (item) => Number.isFinite(item.elevation_m);
+  const values = (profile || []).filter(valid);
   elements.routeProfileSection.hidden = values.length < 2;
   if (values.length < 2) return;
   const canvas = elements.routeProfileCanvas;
@@ -2243,24 +2259,37 @@ function drawRouteProfile(profile) {
   const minimum = Math.min(...elevations);
   const maximum = Math.max(...elevations);
   const span = Math.max(10, maximum - minimum);
-  const maxDistance = Math.max(1, Number(values.at(-1).distance_m));
+  const maxDistance = Math.max(1, Number(profile.at(-1).distance_m));
   elements.routeElevationRange.textContent = `${Math.round(minimum)}–${Math.round(maximum)} m`;
   context.clearRect(0, 0, width, height);
   context.fillStyle = "rgba(38,115,82,0.10)";
   context.strokeStyle = "#267352";
   context.lineWidth = 2;
-  context.beginPath();
-  values.forEach((item, index) => {
-    const x = padding + Number(item.distance_m) / maxDistance * (width - padding * 2);
-    const y = height - padding - (Number(item.elevation_m) - minimum) / span * (height - padding * 2);
-    if (index === 0) context.moveTo(x, y);
-    else context.lineTo(x, y);
-  });
-  context.stroke();
-  context.lineTo(width - padding, height - padding);
-  context.lineTo(padding, height - padding);
-  context.closePath();
-  context.fill();
+  let firstX = null, lastX;
+  function finishSegment() {
+    if (firstX === null) return;
+    context.stroke();
+    context.lineTo(lastX, height - padding);
+    context.lineTo(firstX, height - padding);
+    context.closePath();
+    context.fill();
+    firstX = null;
+  }
+  for (const item of profile) {
+    if (!valid(item)) {
+      finishSegment();
+      continue;
+    }
+    const x = padding + item.distance_m / maxDistance * (width - padding * 2);
+    const y = height - padding - (item.elevation_m - minimum) / span * (height - padding * 2);
+    if (firstX === null) {
+      context.beginPath();
+      context.moveTo(x, y);
+      firstX = x;
+    } else context.lineTo(x, y);
+    lastX = x;
+  }
+  finishSegment();
 }
 
 function localizedManeuver(maneuver) {
@@ -3592,21 +3621,7 @@ function addPersonalLayers() {
 
   map.addSource("terrain-contours", {
     type: "vector",
-    tiles: [state.terrainDemSource.contourProtocolUrl({
-      thresholds: {
-        5: [500, 1000],
-        7: [200, 1000],
-        8: [100, 500],
-        9: [50, 250],
-        10: [20, 100],
-        11: [10, 50]
-      },
-      contourLayer: "contours",
-      elevationKey: "elevation",
-      levelKey: "level",
-      extent: 4096,
-      buffer: 1
-    })],
+    tiles: [terrainContourUrl(state.terrainDemSource)],
     maxzoom: 12
   });
   map.addLayer({
@@ -4389,6 +4404,7 @@ function showTrackPopup(feature) {
 }
 
 function openTrackDialog(feature) {
+  state.trackSession = { saving: false };
   const props = feature.properties || {};
   elements.trackId.value = props.id || "";
   elements.trackVersion.value = props.version || "";
@@ -4404,10 +4420,14 @@ function openTrackDialog(feature) {
 
 async function saveTrack(event) {
   event.preventDefault();
+  const session = state.trackSession;
+  if (!session || session.saving) return;
+  const selected = state.selectedMapFeature;
   const id = elements.trackId.value;
   const feature = state.tracks.features.find((item) => item.properties?.id === id);
   if (!feature) return;
   try {
+    session.saving = true;
     await api(`/tracks/${encodeURIComponent(id)}`, {
       method: "PUT",
       body: JSON.stringify({
@@ -4420,17 +4440,25 @@ async function saveTrack(event) {
         geometry: feature.geometry
       })
     });
-    elements.trackDialog.close();
-    closeMapFeatureDetail();
+    if (state.trackSession === session && elements.trackDialog.open) {
+      elements.trackDialog.close();
+      if (state.selectedMapFeature === selected) closeMapFeatureDetail();
+    }
     await refreshAfterWrite("轨迹已更新");
   } catch (error) {
     showToast(error.message, true);
+  } finally {
+    session.saving = false;
   }
 }
 
 function openPlaceDialog(featureOrCoordinate, options = {}) {
   const isFeature = featureOrCoordinate?.type === "Feature";
   const isEdit = isFeature && !options.copyAsNew;
+  if (isEdit) {
+    featureOrCoordinate = findFeature("place", featureOrCoordinate.properties?.id);
+    if (!featureOrCoordinate?.properties?.version) return showToast("请刷新后再编辑点位", true);
+  }
   state.placeSession = { saving: false, createId: isEdit ? null : newOperationId() };
   elements.placeForm.querySelector('[type="submit"]').disabled = false;
   const props = isFeature ? featureOrCoordinate.properties : {};
@@ -4446,8 +4474,8 @@ function openPlaceDialog(featureOrCoordinate, options = {}) {
   elements.placeNote.value = props.note || "";
   const selectedCollections = options.collectionIds || featureCollections(props).map((collection) => collection.id);
   renderPlaceCollectionChoices(selectedCollections);
-  elements.longitude.value = Number(coordinates[0]).toFixed(7);
-  elements.latitude.value = Number(coordinates[1]).toFixed(7);
+  elements.longitude.value = String(coordinates[0]);
+  elements.latitude.value = String(coordinates[1]);
   elements.placeCoordinates.textContent = `${elements.longitude.value}, ${elements.latitude.value}`;
   elements.placeDialog.showModal();
   setTimeout(() => elements.placeName.focus(), 0);
@@ -4473,8 +4501,10 @@ async function savePlace(event) {
     longitude: Number(elements.longitude.value),
     latitude: Number(elements.latitude.value)
   };
-  if (id) payload.version = Number(elements.placeVersion.value);
-  else payload.id = session.createId;
+  if (id) {
+    payload.version = Number(elements.placeVersion.value);
+    payload.preserve_geometry = true;
+  } else payload.id = session.createId;
   const submit = elements.placeForm.querySelector('[type="submit"]');
   session.saving = true;
   submit.disabled = true;
@@ -4576,9 +4606,34 @@ function polygonArea(coordinates) {
   return Math.abs(area * radius * radius / 2);
 }
 
-function createTerrainDemSource() {
+function terrainContourUrl(source) {
+  return source.contourProtocolUrl({
+    thresholds: { 5: [500, 1000], 7: [200, 1000], 8: [100, 500], 9: [50, 250], 10: [20, 100], 11: [10, 50] },
+    contourLayer: "contours", elevationKey: "elevation", levelKey: "level", extent: 4096, buffer: 1
+  });
+}
+
+async function refreshTerrainSource(revision) {
+  if (!revision || revision === state.elevationRevision || state.terrainLoading) return;
+  state.terrainLoading = true;
+  try {
+    const previous = state.terrainDemSource;
+    const next = createTerrainDemSource(revision);
+    await next.manager.loaded;
+    state.map.getSource("terrain-dem")?.setTiles([next.sharedDemProtocolUrl]);
+    state.map.getSource("terrain-contours")?.setTiles([terrainContourUrl(next)]);
+    state.terrainDemSource = next;
+    state.elevationRevision = revision;
+    maplibregl.removeProtocol(previous.sharedDemProtocolId);
+    maplibregl.removeProtocol(previous.contourProtocolId);
+  } finally {
+    state.terrainLoading = false;
+  }
+}
+
+function createTerrainDemSource(revision) {
   const source = new mlcontour.DemSource({
-    url: `${window.location.origin}/api/terrain/{z}/{x}/{y}.png`,
+    url: `${window.location.origin}/api/terrain/{z}/{x}/{y}.png?v=${encodeURIComponent(revision || "unpublished")}`,
     encoding: "terrarium",
     maxzoom: 12,
     worker: true,
@@ -4692,6 +4747,7 @@ async function checkServices(knownPackStatus = null) {
     updateCoveragePrompt();
     updateStatus(apiStatus);
     updateCapabilities(capabilities);
+    refreshTerrainSource(capabilities.services?.elevation?.revision).catch((error) => console.warn("Terrain refresh failed", error));
   } catch {
     elements.dbState.textContent = "异常";
     elements.martinState.textContent = "异常";
@@ -5394,7 +5450,8 @@ async function init() {
 
   const protocol = new pmtiles.Protocol();
   maplibregl.addProtocol("pmtiles", protocol.tile);
-  state.terrainDemSource = createTerrainDemSource();
+  state.elevationRevision = packStatus?.elevationRevision;
+  state.terrainDemSource = createTerrainDemSource(state.elevationRevision);
   await state.terrainDemSource.manager.loaded;
   const initialStyleDatasets = renderingMapCatalog().datasets;
   state.renderedPackIds = initialStyleDatasets.map((dataset) => dataset.id).sort();
