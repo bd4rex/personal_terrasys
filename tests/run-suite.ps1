@@ -60,7 +60,7 @@ function Invoke-BrowserTest {
   $runtimePath = Join-Path $root "runtime"
   New-Item -ItemType Directory -Force -Path $runtimePath | Out-Null
   $arguments = @(
-    "run", "--rm",
+    "run", "--rm", "--shm-size", "1g",
     "--network", "container:terrasys-web",
     "-e", "TERRASYS_UI_URL=$BrowserBaseUrl",
     "-v", "${runtimePath}:/work/runtime",

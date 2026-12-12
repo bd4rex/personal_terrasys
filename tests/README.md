@@ -34,7 +34,7 @@ Actual PostGIS tests only run with an explicit `TERRASYS_TEST_DATABASE_URL` poin
 
 Full recovery uses a separate empty Docker engine on the same host with the kit and work paths available for bind mounts. It loads the archive, disables pulls and checks image IDs. For a separate data-only drill with cached images, see the [recovery guide](../docs/OFFLINE_RECOVERY.md).
 
-The browser profiles build `terrasys-ui-test:suite` and share the `terrasys-web` network namespace. Use `-SkipImageBuild` to reuse an existing image during repeated runs; do not skip the build after changing a test or its baseline.
+The browser profiles build `terrasys-ui-test:suite` and share the `terrasys-web` network namespace. Each browser container gets a 1 GiB shared memory limit for Chromium. Use `-SkipImageBuild` to reuse an existing image during repeated runs. Rebuild after changing a test or its baseline.
 
 ## Regression coverage
 
@@ -53,7 +53,9 @@ The catalog groups the project's hard-won contracts into these areas:
 
 Playwright screenshots go to the gitignored `runtime/ui-smoke`, `runtime/resource-console-smoke`, and `runtime/information-layer-console-smoke` directories. The performance test prints current, baseline, and percentage-delta values. Recovery reports go to `runtime/recovery-audit`.
 
-`scripts/smoke-test.ps1` creates temporary collections, places, tracks, media, and exports, then cleans them on success or failure. Browser tests intercept write-oriented maintenance requests and do not perform real deletion or rebuild actions. The `recovery` profile creates temporary isolated containers, a network, and volumes that the recovery script removes afterward.
+`tests/ui-smoke.cjs` intercepts `POST /api/maintenance/jobs` for the Jiangsu verification button. It checks the requested pack and action, then checks that the success notification shows the job label from the simulated HTTP 202 response. The `full` profile separately submits real verification jobs for every installed pack and waits for completion.
+
+`scripts/smoke-test.ps1` creates temporary collections, places, tracks, media, and exports, then cleans them on success or failure. The `recovery` profile creates temporary isolated containers, a network, and volumes that the recovery script removes afterward.
 
 ## Maintenance rules
 

@@ -53,18 +53,18 @@ fs.mkdirSync(outputDir, { recursive: true });
       }
     });
   });
-  await page.route("**/api/maintenance", async (route) => {
-    if (route.request().method() === "POST" && route.request().url().endsWith("/jobs")) {
-      const payload = route.request().postDataJSON();
-      return route.fulfill({
-        status: 202,
-        contentType: "application/json",
-        body: JSON.stringify({
-          id: "ui-verify-job", resourceId: payload.resourceId, action: payload.action,
-          label: `${payload.resourceId}地图包`, status: "queued"
-        })
-      });
+  // Keep the UI interaction isolated. The full API smoke test runs real verification jobs.
+  const jobsUrl = new URL("/api/maintenance/jobs", baseUrl).href;
+  const verifyJob = { id: "ui-verify-job", resourceId: "jiangsu", action: "verify", label: "江苏地图包", status: "queued" };
+  await page.route(jobsUrl, (route) => {
+    const request = route.request();
+    const body = request.method() === "POST" && request.postDataJSON();
+    if (body?.resourceId !== verifyJob.resourceId || body?.action !== verifyJob.action) {
+      return route.fulfill({ status: 400, json: { detail: "Unexpected maintenance request in UI smoke test" } });
     }
+    return route.fulfill({ status: 202, json: verifyJob });
+  });
+  await page.route("**/api/maintenance", async (route) => {
     if (route.request().method() !== "GET") return route.continue();
     const now = Date.now();
     return route.fulfill({
@@ -367,14 +367,15 @@ fs.mkdirSync(outputDir, { recursive: true });
   }
   await resourcePage.screenshot({ path: path.join(outputDir, "resource-console.png"), fullPage: false });
   await resourcePage.close();
-  const verifyRequest = page.waitForRequest((request) => request.url().endsWith("/api/maintenance/jobs")
-    && request.method() === "POST" && request.postDataJSON()?.action === "verify");
-  await page.getByRole("button", { name: "校验 江苏省" }).click();
-  const queuedVerification = await verifyRequest;
-  if (queuedVerification.postDataJSON()?.resourceId !== "jiangsu") {
-    throw new Error("Jiangsu verification did not use the maintenance queue.");
+  const [verification] = await Promise.all([
+    page.waitForResponse(jobsUrl, { timeout: 10000 }),
+    page.getByRole("button", { name: "校验 江苏省", exact: true }).click()
+  ]);
+  const receipt = await verification.json();
+  if (verification.status() !== 202 || receipt.id !== verifyJob.id || receipt.status !== "queued") {
+    throw new Error(`Unexpected Jiangsu verification receipt (HTTP ${verification.status()}): ${JSON.stringify(receipt)}`);
   }
-  await page.waitForFunction(() => document.querySelector("#toast")?.textContent.includes("后台队列"), null, { timeout: 30000 });
+  await page.locator("#toast:not(.error)").filter({ hasText: receipt.label }).waitFor({ state: "visible", timeout: 5000 });
   await page.getByRole("button", { name: "聚焦 江苏省" }).click();
   await page.waitForFunction(() => document.querySelector("#activePackName")?.textContent === "江苏省");
   await page.waitForTimeout(2200);

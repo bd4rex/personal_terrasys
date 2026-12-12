@@ -181,6 +181,7 @@
       "automation": ["tests/ui-smoke.cjs"],
       "assertions": [
         "TerraSys branding, collapsed-sidebar accessibility, local Carto rendering, PMTiles details, collections, offline search, edit mode, contours, legend, attribution, and narrow layout pass.",
+        "The Jiangsu verification button posts the correct pack and action to the intercepted job endpoint. A visible success notification identifies the job from its HTTP 202 receipt.",
         "Runtime console and network failures contain no unexpected errors."
       ],
       "evidence": "Playwright console output and runtime/ui-smoke screenshots."
