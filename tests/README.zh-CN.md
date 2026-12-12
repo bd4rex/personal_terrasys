@@ -34,7 +34,9 @@ pwsh -NoProfile -File ./tests/run-suite.ps1 -Profile recovery -RecoveryContext t
 
 完整恢复演练需要同机空白 Docker 引擎，须能按原路径挂载恢复包和工作目录。演练会加载归档、禁止拉取并核对镜像 ID。已有镜像的主机可单独执行数据演练，详见[恢复指南](../docs/OFFLINE_RECOVERY.zh-CN.md)。
 
-浏览器层会构建 `terrasys-ui-test:suite`，并与 `terrasys-web` 共享网络命名空间。重复测试时可用 `-SkipImageBuild` 复用已构建镜像；测试脚本或基线有变化时不要跳过构建。
+浏览器层会构建 `terrasys-ui-test:suite`，并与 `terrasys-web` 共享网络命名空间。每个浏览器容器为 Chromium 设置 1 GiB 共享内存上限。重复测试时可用 `-SkipImageBuild` 复用已构建镜像。测试脚本或基线有变化时需重新构建。
+
+Playwright 默认用一幅本地 Carto PNG 模拟 OSM 瓦片，并通过 OpenFreeMap 的元数据将矢量请求指向本机全球 PMTiles。地图用例检查 PNG 响应、实际渲染的矢量要素，以及单源和双源中断后的回退。离线主界面和启动测试也使用本地矢量元数据，避免刷新页面时受公网请求影响。加上 `-Profile browser -LiveMapProviders` 可实测公网来源，单独运行浏览器脚本时可设置 `TERRASYS_LIVE_MAP_PROVIDERS=1`。公网超时会导致实测失败，模拟断网的环节仍保留。
 
 ## 回归覆盖
 
@@ -53,7 +55,9 @@ pwsh -NoProfile -File ./tests/run-suite.ps1 -Profile recovery -RecoveryContext t
 
 Playwright 截图写入忽略版本控制的 `runtime/ui-smoke`、`runtime/resource-console-smoke` 和 `runtime/information-layer-console-smoke`。性能脚本输出当前值、基线值和百分比变化。恢复演练报告写入 `runtime/recovery-audit`。
 
-`scripts/smoke-test.ps1` 会创建临时集合、点位、轨迹、媒体和导出文件，并在成功或失败时执行清理。浏览器测试拦截需要写入的维护请求，不会触发真实删除或重建。`recovery` profile 会创建临时隔离容器、网络和卷，并由恢复脚本清理。
+`tests/ui-smoke.cjs` 拦截“校验 江苏省”按钮发出的 `POST /api/maintenance/jobs`，核对地图包和动作，再检查页面的成功提示是否显示模拟 HTTP 202 回执中的任务名称。`full` 测试另行向真实队列提交每个已安装地图包的校验任务，并等待执行完成。
+
+`scripts/smoke-test.ps1` 会创建临时集合、点位、轨迹、媒体和导出文件，并在成功或失败时执行清理。`recovery` profile 会创建临时隔离容器、网络和卷，并由恢复脚本清理。
 
 ## 维护规则
 

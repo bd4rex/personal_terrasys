@@ -181,6 +181,7 @@
       "automation": ["tests/ui-smoke.cjs"],
       "assertions": [
         "TerraSys branding, collapsed-sidebar accessibility, local Carto rendering, PMTiles details, collections, offline search, edit mode, contours, legend, attribution, and narrow layout pass.",
+        "The Jiangsu verification button posts the correct pack and action to the intercepted job endpoint. A visible success notification identifies the job from its HTTP 202 receipt.",
         "Runtime console and network failures contain no unexpected errors."
       ],
       "evidence": "Playwright console output and runtime/ui-smoke screenshots."
@@ -207,7 +208,8 @@
       "automation": ["tests/world-map-smoke.cjs"],
       "assertions": [
         "Local Carto, OSM Standard, OpenFreeMap, regional PMTiles, and the world overview switch without rebuilding the full style.",
-        "Provider failure and Carto synchronization states retain the correct fallback.",
+        "The OSM source returns a PNG and the OpenFreeMap source renders vector features on selection and after OSM failure. Default runs use local tile fixtures. LiveMapProviders exercises public endpoints.",
+        "Failure of both providers and Carto synchronization states retain the correct fallback.",
         "Viewport/polygon coverage avoids coastal, ocean, antimeridian, and low-zoom false prompts."
       ],
       "evidence": "Playwright output and targeted world-map screenshots."

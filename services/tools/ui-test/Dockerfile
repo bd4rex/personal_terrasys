@@ -3,6 +3,7 @@ FROM mcr.microsoft.com/playwright:v1.61.1-noble@sha256:5b8f294aff9041b7191c34a4b
 WORKDIR /work
 RUN npm install --no-save --save-exact playwright@1.61.1
 
+COPY tests/map-provider-fixtures.cjs /work/tests/map-provider-fixtures.cjs
 COPY tests/ui-smoke.cjs /work/tests/ui-smoke.cjs
 COPY tests/world-map-smoke.cjs /work/tests/world-map-smoke.cjs
 COPY tests/resource-console-smoke.cjs /work/tests/resource-console-smoke.cjs
