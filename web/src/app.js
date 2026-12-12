@@ -105,6 +105,7 @@ const state = {
   placeSession: null,
   trackSession: null,
   collectionSession: null,
+  pendingCollections: new Set(),
   mediaRequestId: 0,
   importAttempt: null,
   resultMode: null,
@@ -169,6 +170,7 @@ function cacheElements() {
     "detailKnowledgeSection", "detailKnowledgeLinks", "detailPersonalSection", "detailPersonalLinks", "collectionFilter",
     "manageCollectionsButton", "collectionDialog", "collectionForm", "collectionId",
     "collectionName", "collectionColor", "collectionNote", "collectionManagerList",
+    "collectionFeedback", "collectionMerge", "trackFeedback", "placeFeedback",
     "emergencyFilters", "routePanel", "routeCloseButton", "routeStartLabel", "routeEndLabel", "routeEngineMode", "routeCoverageStatus", "routeRecentSection", "routeRecentList",
     "routeEmpty", "routeResult", "routeDistance", "routeDuration", "routeProfileSection",
     "routeElevationRange", "routeProfileCanvas", "routeManeuvers", "routeClearButton", "routeSpeakButton", "routeSaveButton", "routeSwapButton", "routeLocationButton",
@@ -200,15 +202,17 @@ async function api(path, options = {}) {
       : { "Content-Type": "application/json", ...(options.headers || {}) }
   });
   if (!response.ok) {
-    let message = `${response.status} ${response.statusText}`;
+    const error = new Error(`${response.status} ${response.statusText}`);
+    error.status = response.status;
     try {
       const payload = await response.json();
       const detail = payload.detail;
-      message = typeof detail === "string" ? detail : detail?.message || message;
+      error.message = typeof detail === "string" ? detail : detail?.message || error.message;
+      error.code = detail?.code;
     } catch {
       // Keep the HTTP status when the response has no JSON body.
     }
-    throw new Error(message);
+    throw error;
   }
   if (response.status === 204) return null;
   return response.json();
@@ -984,6 +988,7 @@ function renderResourceUpdates() {
   const checks = state.resourceInventory?.updateChecks || [];
   const updates = checks.filter((item) => item.updateAvailable);
   const currentChecks = checks.filter((item) => !item.updateAvailable);
+  const unknown = currentChecks.filter((item) => item.updateError || item.statusKind === "unknown").length;
   const regularUpdates = updates.filter((item) => !item.heavy);
   const settings = state.maintenance?.settings || {};
   const workerOnline = Boolean(state.maintenance?.worker?.online);
@@ -1014,13 +1019,14 @@ function renderResourceUpdates() {
       <div class="resource-update-summary"><strong>${updates.length} 项需要处理</strong><span class="resource-worker-state ${workerOnline ? "online" : ""}">${workerOnline ? "本机维护服务运行中" : "本机维护服务未运行"}</span></div>
       <div class="resource-update-actions">
         <label class="resource-auto-toggle"><input type="checkbox" data-resource-auto-toggle ${settings.enabled ? "checked" : ""} /><span>自动更新常规资源</span></label>
-        <button class="command-button primary" type="button" data-resource-update-all ${!workerOnline || !regularUpdates.length ? "disabled" : ""}><i data-lucide="refresh-cw"></i><span>${regularUpdates.length ? "全部更新" : "常规资源已最新"}</span></button>
+        <button class="command-button primary" type="button" data-resource-update-all ${!workerOnline || !regularUpdates.length ? "disabled" : ""}><i data-lucide="refresh-cw"></i><span>${regularUpdates.length ? "全部更新" : "暂无可用更新"}</span></button>
       </div>
     </div>
     <div class="resource-auto-options ${settings.enabled ? "" : "disabled"}" aria-label="自动更新范围">${automaticOptions}</div>
     ${jobStrip}
     ${updates.length
     ? `<div class="resource-section-title">需要处理<span>${updates.length} 项</span></div>${updates.map((item) => renderResourceUpdateRow(item, true)).join("")}`
+    : unknown ? `<div class="resource-empty resource-update-empty"><div><i data-lucide="circle-help"></i><strong>${unknown} 项版本未确认</strong><span>请重新检查上游，确认是否需要更新</span></div></div>`
     : '<div class="resource-empty resource-update-empty"><div><i data-lucide="circle-check-big"></i><strong>已是最新状态</strong><span>地图、目录、天气、知识库与共享索引均已检查</span></div></div>'}
     <div class="resource-section-title">检查结果<span>${currentChecks.length} 项</span></div>
     ${currentChecks.map((item) => renderResourceUpdateRow(item, false)).join("")}`;
@@ -1076,7 +1082,7 @@ function renderResourceUpdateRow(item, actionable) {
       ? `<button class="command-button resource-task-action" type="button" data-maintenance-retry="${escapeHtml(retryableJob.id)}" title="重试${escapeHtml(displayName)}维护任务"><i data-lucide="rotate-ccw"></i><span>重试</span></button>`
       : actionable
         ? `<button class="command-button" type="button" data-resource-update-now="${escapeHtml(item.id)}" data-resource-update-action="${escapeHtml(maintenanceAction)}" ${!state.maintenance?.worker?.online ? "disabled" : ""}><i data-lucide="${maintenanceAction === "rebuild" ? "hammer" : item.heavy ? "database-zap" : "refresh-cw"}"></i><span>${actionLabel}</span></button>`
-        : `<span class="resource-row-status ${item.updateAvailable ? "update" : "ready"}">${statusLabels[item.statusKind] || "最新"}</span>`;
+        : `<span class="resource-row-status ${item.updateAvailable ? "update" : item.statusKind === "unknown" ? "partial" : "ready"}">${item.updateError ? "检查失败" : statusLabels[item.statusKind] || "未确认"}</span>`;
   return `<div class="resource-update-row ${job || retryableJob ? "has-job" : ""} ${escapeHtml(rowState)}" data-resource-update="${escapeHtml(item.id)}">
     <span class="resource-row-icon"><i data-lucide="${icons[item.type] || "refresh-cw"}"></i></span>
     <span class="resource-row-copy"><strong>${escapeHtml(displayName)}</strong><span>${item.heavy ? "重型维护 · " : ""}${escapeHtml(item.reason || (item.updateAvailable ? "需要处理" : "当前可用"))}</span><span class="resource-time-grid">${timeline.map(([label, value]) => `<small><b>${label}</b>${escapeHtml(value ? formatDate(value) : "待检查")}</small>`).join("")}</span></span>
@@ -1408,16 +1414,20 @@ async function runResourceBulkAction(action) {
     return;
   }
   if (action === "update") {
-    const updateIds = ids.filter((id) => state.resourceInventory?.updateChecks?.some((item) => item.id === id && item.updateAvailable));
-    if (!updateIds.length) {
-      showToast("所选地图包均为最新状态");
+    const checks = ids.map((id) => state.resourceInventory?.updateChecks?.find((item) => item.id === id));
+    const unknown = checks.filter((item) => !item || (!item.updateAvailable && (item.updateError || item.statusKind === "unknown"))).length;
+    const updates = checks.filter((item) => item?.updateAvailable);
+    if (!updates.length) {
+      showToast(unknown ? `${unknown} 项版本未确认，请重新检查上游` : "所选地图包均无需更新", !!unknown);
       return;
     }
-    for (const id of updateIds) {
-      const check = state.resourceInventory?.updateChecks?.find((item) => item.id === id);
-      await queueMaintenanceJob(id, check?.action || "update");
+    let accepted = 0;
+    for (const check of updates) {
+      if (await queueMaintenanceJob(check.id, check.action || "update")) accepted += 1;
     }
-    showToast(`${updateIds.length} 个地图包更新已加入队列`);
+    const skipped = unknown ? `，${unknown} 项版本未确认` : "";
+    const failed = updates.length - accepted;
+    showToast(`${accepted} 个地图包更新已加入队列${skipped}${failed ? `，${failed} 项提交失败` : ""}`, !!(failed || unknown));
   }
 }
 
@@ -1576,6 +1586,7 @@ function setDetailButton(button, icon, label) {
 }
 
 function resetDetailContext() {
+  setDetailButton(elements.detailRouteButton, "navigation", "到这里");
   elements.detailTagsSection.hidden = true;
   elements.detailTags.innerHTML = "";
   elements.detailKnowledgeSection.hidden = true;
@@ -1675,9 +1686,48 @@ async function showMapFeatureDetail(feature, coordinate, options = {}) {
   }
 }
 
+function lineSegments(geometry) {
+  return geometry.type === "LineString" ? [geometry.coordinates] : geometry.coordinates;
+}
+
+// Measure to each finite great-circle arc, including both endpoints. Unit
+// vectors avoid the longitude discontinuity and keep distinct GPX legs apart.
+function distanceToTrack(coordinate, geometry) {
+  function unit([lon, lat]) {
+    const phi = lat * Math.PI / 180, lambda = lon * Math.PI / 180;
+    const r = Math.cos(phi);
+    return [r * Math.cos(lambda), r * Math.sin(lambda), Math.sin(phi)];
+  }
+  const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+  const p = unit(coordinate);
+  let best = Infinity;
+  for (const line of lineSegments(geometry)) {
+    let a;
+    for (const vertex of line) {
+      const b = unit(vertex);
+      best = Math.min(best, (p[0] - b[0]) ** 2 + (p[1] - b[1]) ** 2 + (p[2] - b[2]) ** 2);
+      if (best === 0) return 0;
+      if (a) {
+        const ab = dot(a, b), ap = dot(a, p), bp = dot(b, p);
+        // Both tangents must point into the arc for the projection to lie on it.
+        if (bp > ap * ab && ap > bp * ab && ab > -1 + 1e-14) {
+          const n = [a[1]*b[2] - a[2]*b[1], a[2]*b[0] - a[0]*b[2], a[0]*b[1] - a[1]*b[0]];
+          const length2 = dot(n, n);
+          if (length2 > 0) {
+            const sin2 = Math.min(1, dot(p, n) ** 2 / length2);
+            best = Math.min(best, 2 * sin2 / (1 + Math.sqrt(1 - sin2)));
+          }
+        }
+      }
+      a = b;
+    }
+  }
+  return Number.isFinite(best) ? 2 * 6371008.8 * Math.asin(Math.min(1, Math.sqrt(best) / 2)) : Infinity;
+}
+
 function relatedTracksForPlace(coordinate) {
   return state.tracks.features
-    .map((feature) => ({ feature, distance: haversine(coordinate, featureCenter(feature)) }))
+    .map((feature) => ({ feature, distance: distanceToTrack(coordinate, feature.geometry) }))
     .filter((item) => item.distance <= 50_000)
     .sort((left, right) => left.distance - right.distance)
     .slice(0, 3);
@@ -1751,7 +1801,7 @@ async function showPersonalTrackDetail(feature) {
   const canonical = state.tracks.features.find((item) => item.properties?.id === feature.properties?.id) || feature;
   const requestId = ++state.detailRequestId;
   const props = canonical.properties || {};
-  const coordinate = featureCenter(canonical);
+  const coordinate = lineSegments(canonical.geometry)[0][0].slice(0, 2);
   state.selectedMapFeature = { kind: "track", feature: canonical, coordinate };
   resetDetailContext();
   elements.detailEyebrow.textContent = "我的个人轨迹";
@@ -1773,6 +1823,7 @@ async function showPersonalTrackDetail(feature) {
   elements.detailDeleteButton.hidden = false;
   elements.detailNearbyButton.disabled = false;
   setDetailButton(elements.detailNearbyButton, "download", "GPX");
+  setDetailButton(elements.detailRouteButton, "navigation", "到起点");
   setDetailButton(elements.detailSaveButton, "pencil", "编辑");
   elements.detailPanel.hidden = false;
   document.body.classList.add("detail-open");
@@ -1926,6 +1977,49 @@ function featureTags(properties) {
   return [];
 }
 
+function editorFeedback(element, message = "", error = false) {
+  element.textContent = message;
+  element.classList.toggle("error", error);
+  element.hidden = !message;
+}
+
+function selectEditorValue(select, value) {
+  select.querySelector("option[data-custom]")?.remove();
+  if (![...select.options].some((option) => option.value === value)) {
+    const option = new Option(value || "未分类", value);
+    option.dataset.custom = "true";
+    select.add(option);
+  }
+  select.value = value;
+}
+
+function formatEditorTags(tags) {
+  return tags.map((tag) => /[",\r\n]|^\s|\s$/.test(tag) ? '"' + tag.replaceAll('"', '""') + '"' : tag).join(", ");
+}
+
+function readEditorTags(value, session) {
+  if (value === session.tagText) return session.tags;
+  const tags = [];
+  // A comma separates tags unless quoted. Two quotes inside a quoted field
+  // represent one literal quote, consistent with the text shown on open.
+  let field = "", quoted = false;
+  for (let i = 0; i < value.length; i += 1) {
+    const char = value[i];
+    if (char === '"' && quoted && value[i + 1] === '"') {
+      field += '"';
+      i += 1;
+    } else if (char === '"' && (quoted || !field.trim())) {
+      quoted = !quoted;
+    } else if (char === "," && !quoted) {
+      if (field.trim()) tags.push(field.trim());
+      field = "";
+    } else field += char;
+  }
+  if (quoted) throw new Error("标签中的双引号不完整，请补齐后再保存");
+  if (field.trim()) tags.push(field.trim());
+  return tags;
+}
+
 function featureCollections(properties) {
   const collections = properties?.collections;
   if (Array.isArray(collections)) return collections;
@@ -1974,7 +2068,9 @@ function renderPlaceCollectionChoices(selectedIds = []) {
 }
 
 function resetCollectionForm(collection = null) {
-  state.collectionSession = { saving: false };
+  state.collectionSession = { saving: false, original: collection };
+  elements.collectionMerge.hidden = true;
+  editorFeedback(elements.collectionFeedback);
   elements.collectionId.value = collection?.id || "";
   elements.collectionName.value = collection?.name || "";
   elements.collectionColor.value = collection?.color || "#267352";
@@ -2098,7 +2194,7 @@ function updateRouteSource() {
   if (!source) return;
   const features = [];
   if (state.route.result?.geometry) {
-    features.push({ type: "Feature", properties: {}, geometry: state.route.result.geometry });
+    features.push({ type: "Feature", properties: {}, geometry: renderedLineGeometry(state.route.result.geometry) });
   }
   state.route.locations.forEach((location, index) => {
     if (!location) return;
@@ -2209,7 +2305,8 @@ async function searchRouteLocation(index) {
       const sourcePenalty = ["personal_place", "personal_track"].includes(item.kind) ? -50 : item.kind === "geocoder" ? -25 : 0;
       const longitude = Number(item.longitude);
       const latitude = Number(item.latitude);
-      const distance = Math.hypot((longitude - center.lng) * Math.cos(center.lat * Math.PI / 180), latitude - center.lat);
+      const deltaLon = ((longitude - center.lng + 540) % 360) - 180;
+      const distance = Math.hypot(deltaLon * Math.cos(center.lat * Math.PI / 180), latitude - center.lat);
       return exactPenalty + sourcePenalty + distance;
     };
     const match = candidates.sort((left, right) => score(left) - score(right))[0];
@@ -2395,10 +2492,7 @@ async function runRoute() {
     state.route.resultInput = input;
     updateRouteSource();
     renderRouteResult(result);
-    const bounds = result.geometry.coordinates.reduce(
-      (current, coordinate) => current.extend(coordinate),
-      new maplibregl.LngLatBounds(result.geometry.coordinates[0], result.geometry.coordinates[0])
-    );
+    const bounds = trackBounds(result.geometry);
     state.map.fitBounds(bounds, {
       padding: { top: 80, right: 370, bottom: 72, left: document.body.classList.contains("panel-collapsed") ? 72 : 400 },
       duration: 650
@@ -3716,7 +3810,7 @@ function addPersonalLayers() {
     }
   });
 
-  map.addSource("personal-tracks", { type: "geojson", data: state.tracks });
+  map.addSource("personal-tracks", { type: "geojson", data: renderedTracks(state.tracks) });
   map.addLayer({
     id: "personal-track-halo",
     type: "line",
@@ -4134,7 +4228,7 @@ async function refreshData(query = state.searchQuery) {
   const placesSource = state.map.getSource("personal-places");
   const tracksSource = state.map.getSource("personal-tracks");
   if (placesSource) placesSource.setData(places);
-  if (tracksSource) tracksSource.setData(tracks);
+  if (tracksSource) tracksSource.setData(renderedTracks(tracks));
   updateSearchMap();
   renderPersonalList();
   elements.refreshWarning.hidden = true;
@@ -4184,7 +4278,10 @@ async function importGpx() {
       method: "POST", body: form, headers: { "Idempotency-Key": state.importAttempt.id }
     });
     state.importAttempt = null;
-    await refreshAfterWrite(`已导入 ${result.count} 条轨迹`);
+    const skipped = [];
+    if (result.skippedTracks) skipped.push(`${result.skippedTracks} 条轨迹`);
+    if (result.skippedSegments) skipped.push(`${result.skippedSegments} 个片段`);
+    await refreshAfterWrite(`已导入 ${result.count} 条轨迹` + (skipped.length ? `，已跳过${skipped.join("和")}` : ""));
   } catch (error) {
     showToast(error.message, true);
   } finally {
@@ -4325,22 +4422,67 @@ function findFeature(kind, id) {
   return collection.features.find((feature) => String(feature.properties?.id) === String(id));
 }
 
-function featureCenter(feature) {
-  if (feature.geometry.type === "Point") return feature.geometry.coordinates;
-  const lines = feature.geometry.type === "LineString" ? [feature.geometry.coordinates] : feature.geometry.coordinates;
-  const coordinates = lines.flat();
-  const totals = coordinates.reduce((sum, coordinate) => [sum[0] + coordinate[0], sum[1] + coordinate[1]], [0, 0]);
-  return [totals[0] / coordinates.length, totals[1] / coordinates.length];
+// Split only the display geometry at the date line. Stored tracks and GPX
+// exports keep the exact coordinates originally recorded.
+function renderedLineGeometry(geometry) {
+  const lines = lineSegments(geometry);
+  const parts = [];
+  for (const line of lines) {
+    let start = 0, edge;
+    for (let i = 1; i < line.length; i += 1) {
+      const [lon, lat] = line[i - 1], [nextLon, nextLat] = line[i];
+      if (Math.abs(nextLon - lon) <= 180) continue;
+      const seam = lon > 0 ? 180 : -180;
+      const span = nextLon + 2 * seam - lon;
+      const y = span ? lat + (nextLat - lat) * (seam - lon) / span : lat;
+      const part = line.slice(start, i);
+      if (edge) part.unshift(edge);
+      part.push([seam, y]);
+      parts.push(part);
+      start = i;
+      edge = [-seam, y];
+    }
+    parts.push(edge ? [edge, ...line.slice(start)] : line);
+  }
+  return parts.length === lines.length ? geometry : { type: "MultiLineString", coordinates: parts };
+}
+
+function renderedTracks(tracks) {
+  return { ...tracks, features: tracks.features.map((feature) => {
+    const geometry = renderedLineGeometry(feature.geometry);
+    return geometry === feature.geometry ? feature : { ...feature, geometry };
+  }) };
+}
+
+function trackBounds(geometry) {
+  const lines = lineSegments(geometry);
+  let [west, south] = lines[0][0];
+  let east = west, north = south;
+  for (const line of lines) {
+    let previous = (west + east) / 2;
+    for (const [lon, lat] of line) {
+      const unwrapped = lon + 360 * Math.round((previous - lon) / 360);
+      west = Math.min(west, unwrapped);
+      east = Math.max(east, unwrapped);
+      south = Math.min(south, lat);
+      north = Math.max(north, lat);
+      previous = unwrapped;
+    }
+  }
+  return [[west, south], [east, north]];
 }
 
 function showListFeature(kind, id) {
   const feature = findFeature(kind, id);
   if (!feature) return;
   closeRoutePanel();
-  const center = featureCenter(feature);
-  state.map.flyTo({ center, zoom: kind === "place" ? 14 : 11, duration: 650 });
-  if (kind === "place") showPersonalPlaceDetail(feature);
-  else showTrackPopup(feature, center);
+  if (kind === "place") {
+    state.map.flyTo({ center: feature.geometry.coordinates, zoom: 14, duration: 650 });
+    showPersonalPlaceDetail(feature);
+  } else {
+    state.map.fitBounds(trackBounds(feature.geometry), { padding: 48, maxZoom: 11, duration: 650 });
+    showTrackPopup(feature);
+  }
 }
 
 function showSearchResult(id) {
@@ -4432,18 +4574,31 @@ function showTrackPopup(feature) {
 }
 
 function openTrackDialog(feature) {
-  state.trackSession = { saving: false };
   const props = feature.properties || {};
+  const tags = featureTags(props);
+  editorFeedback(elements.trackFeedback);
+  elements.trackForm.querySelector('[type="submit"]').disabled = false;
   elements.trackId.value = props.id || "";
   elements.trackVersion.value = props.version || "";
   elements.trackName.value = props.name || "";
-  elements.trackActivity.value = props.activity || "other";
+  selectEditorValue(elements.trackActivity, props.activity ?? "other");
   elements.trackColor.value = props.color || "#c94532";
-  elements.trackTags.value = featureTags(props).join(", ");
+  elements.trackTags.value = formatEditorTags(tags);
+  state.trackSession = { saving: false, tags, tagText: elements.trackTags.value };
   elements.trackNote.value = props.note || "";
   elements.trackSummary.textContent = `${(Number(props.distance_m || 0) / 1000).toFixed(2)} km · 几何路线保持不变`;
   elements.trackDialog.showModal();
   elements.trackName.focus();
+}
+
+function trackDraft() {
+  return {
+    name: elements.trackName.value.trim(),
+    activity: elements.trackActivity.value,
+    color: elements.trackColor.value,
+    tags: elements.trackTags.value,
+    note: elements.trackNote.value
+  };
 }
 
 async function saveTrack(event) {
@@ -4454,29 +4609,36 @@ async function saveTrack(event) {
   const id = elements.trackId.value;
   const feature = state.tracks.features.find((item) => item.properties?.id === id);
   if (!feature) return;
+  const draft = trackDraft();
+  const submit = elements.trackForm.querySelector('[type="submit"]');
+  session.saving = true;
+  submit.disabled = true;
+  editorFeedback(elements.trackFeedback);
   try {
-    session.saving = true;
-    await api(`/tracks/${encodeURIComponent(id)}`, {
+    const saved = await api(`/tracks/${encodeURIComponent(id)}`, {
       method: "PUT",
       body: JSON.stringify({
+        ...draft, tags: readEditorTags(draft.tags, session),
         version: Number(elements.trackVersion.value),
-        name: elements.trackName.value.trim(),
-        activity: elements.trackActivity.value,
-        color: elements.trackColor.value,
-        tags: elements.trackTags.value.split(",").map((item) => item.trim()).filter(Boolean),
-        note: elements.trackNote.value,
         geometry: feature.geometry
       })
     });
     if (state.trackSession === session && elements.trackDialog.open) {
-      elements.trackDialog.close();
-      if (state.selectedMapFeature === selected) closeMapFeatureDetail();
+      if (JSON.stringify(trackDraft()) !== JSON.stringify(draft)) {
+        elements.trackVersion.value = saved.version;
+        editorFeedback(elements.trackFeedback, "已保存上次提交的内容。之后的修改仍在表单中，请再次保存。");
+      } else {
+        elements.trackDialog.close();
+        if (state.selectedMapFeature === selected) closeMapFeatureDetail();
+      }
     }
     await refreshAfterWrite("轨迹已更新");
   } catch (error) {
-    showToast(error.message, true);
+    if (state.trackSession === session && elements.trackDialog.open) editorFeedback(elements.trackFeedback, error.message, true);
+    else showToast(error.message, true);
   } finally {
     session.saving = false;
+    if (state.trackSession === session) submit.disabled = false;
   }
 }
 
@@ -4487,7 +4649,7 @@ function openPlaceDialog(featureOrCoordinate, options = {}) {
     featureOrCoordinate = findFeature("place", featureOrCoordinate.properties?.id);
     if (!featureOrCoordinate?.properties?.version) return showToast("请刷新后再编辑点位", true);
   }
-  state.placeSession = { saving: false, createId: isEdit ? null : newOperationId() };
+  editorFeedback(elements.placeFeedback);
   elements.placeForm.querySelector('[type="submit"]').disabled = false;
   const props = isFeature ? featureOrCoordinate.properties : {};
   const coordinates = isFeature ? featureOrCoordinate.geometry.coordinates : featureOrCoordinate;
@@ -4495,9 +4657,11 @@ function openPlaceDialog(featureOrCoordinate, options = {}) {
   elements.placeId.value = isEdit ? props.id || "" : "";
   elements.placeVersion.value = isEdit ? props.version || "" : "";
   elements.placeName.value = props.name || "";
-  elements.placeCategory.value = props.category || "todo";
+  selectEditorValue(elements.placeCategory, props.category ?? "todo");
   elements.placeProvince.value = props.province || "";
-  elements.placeTags.value = featureTags(props).join(", ");
+  const tags = featureTags(props);
+  elements.placeTags.value = formatEditorTags(tags);
+  state.placeSession = { saving: false, createId: isEdit ? null : newOperationId(), tags, tagText: elements.placeTags.value };
   elements.placeRating.value = props.rating || 0;
   elements.placeNote.value = props.note || "";
   const selectedCollections = options.collectionIds || featureCollections(props).map((collection) => collection.id);
@@ -4509,6 +4673,21 @@ function openPlaceDialog(featureOrCoordinate, options = {}) {
   setTimeout(() => elements.placeName.focus(), 0);
 }
 
+function placeDraft() {
+  return {
+    name: elements.placeName.value.trim(),
+    province: elements.placeProvince.value.trim(),
+    category: elements.placeCategory.value,
+    note: elements.placeNote.value,
+    tags: elements.placeTags.value,
+    collection_ids: Array.from(elements.placeCollectionChoices.querySelectorAll('input[type="checkbox"]:checked'))
+      .map((input) => input.value),
+    rating: Number(elements.placeRating.value) || 0,
+    longitude: Number(elements.longitude.value),
+    latitude: Number(elements.latitude.value)
+  };
+}
+
 async function savePlace(event) {
   event.preventDefault();
   const session = state.placeSession;
@@ -4517,18 +4696,8 @@ async function savePlace(event) {
   const id = elements.placeId.value;
   const reopenDetail = id && state.selectedMapFeature?.kind === "personal"
     && String(state.selectedMapFeature.feature.properties.id) === String(id);
-  const payload = {
-    name: elements.placeName.value.trim(),
-    province: elements.placeProvince.value.trim(),
-    category: elements.placeCategory.value,
-    note: elements.placeNote.value.trim(),
-    tags: elements.placeTags.value.split(",").map((item) => item.trim()).filter(Boolean),
-    collection_ids: Array.from(elements.placeCollectionChoices.querySelectorAll('input[type="checkbox"]:checked'))
-      .map((input) => input.value),
-    rating: Number(elements.placeRating.value) || 0,
-    longitude: Number(elements.longitude.value),
-    latitude: Number(elements.latitude.value)
-  };
+  const draft = placeDraft();
+  const payload = { ...draft };
   if (id) {
     payload.version = Number(elements.placeVersion.value);
     payload.preserve_geometry = true;
@@ -4537,11 +4706,21 @@ async function savePlace(event) {
   session.saving = true;
   submit.disabled = true;
   try {
-    await api(id ? `/places/${encodeURIComponent(id)}` : "/places", {
+    editorFeedback(elements.placeFeedback);
+    payload.tags = readEditorTags(draft.tags, session);
+    const saved = await api(id ? `/places/${encodeURIComponent(id)}` : "/places", {
       method: id ? "PUT" : "POST",
       body: JSON.stringify(payload)
     });
     if (state.placeSession !== session) {
+      await refreshAfterWrite(id ? "点位已更新" : "点位已保存");
+      return;
+    }
+    if (JSON.stringify(placeDraft()) !== JSON.stringify(draft)) {
+      elements.placeId.value = saved.id;
+      elements.placeVersion.value = saved.version;
+      elements.placeDialogTitle.textContent = "编辑点位";
+      editorFeedback(elements.placeFeedback, "已保存上次提交的内容。之后的修改仍在表单中，请再次保存。");
       await refreshAfterWrite(id ? "点位已更新" : "点位已保存");
       return;
     }
@@ -4556,7 +4735,8 @@ async function savePlace(event) {
       closeMapFeatureDetail();
     }
   } catch (error) {
-    showToast(error.message, true);
+    if (state.placeSession === session && elements.placeDialog.open) editorFeedback(elements.placeFeedback, error.message, true);
+    else showToast(error.message, true);
   } finally {
     if (state.placeSession === session) {
       session.saving = false;
@@ -4566,32 +4746,80 @@ async function savePlace(event) {
   }
 }
 
+function collectionDraft() {
+  return {
+    name: elements.collectionName.value.trim(),
+    color: elements.collectionColor.value,
+    note: elements.collectionNote.value
+  };
+}
+
+async function mergeCollectionDraft() {
+  const session = state.collectionSession;
+  if (!session?.original || session.saving) return;
+  const id = session.original.id;
+  session.saving = true;
+  try {
+    const collections = await api("/collections");
+    if (state.collectionSession !== session || !elements.collectionDialog.open) return;
+    const latest = collections.find((collection) => collection.id === id);
+    if (!latest?.updated_at) throw new Error("未找到集合的最新版本，已保留当前输入。");
+    // Keep only local edits. A change to the same field requires an explicit choice.
+    const fields = { name: "名称", color: "颜色", note: "说明" };
+    const merged = collectionDraft();
+    for (const [key, label] of Object.entries(fields)) {
+      const before = session.original[key] ?? "";
+      if (merged[key] === before) merged[key] = latest[key];
+      else if (latest[key] !== before && latest[key] !== merged[key]) {
+        const keep = window.confirm(`集合的${label}在两处均已修改。\n最新内容为“${latest[key]}”\n你的输入为“${merged[key]}”\n确定保留你的输入？取消将采用最新内容。`);
+        if (!keep) merged[key] = latest[key];
+      }
+    }
+    resetCollectionForm(latest);
+    elements.collectionName.value = merged.name;
+    elements.collectionColor.value = merged.color;
+    elements.collectionNote.value = merged.note;
+    editorFeedback(elements.collectionFeedback, "已合并最新内容。请核对后保存。");
+  } catch (error) {
+    if (state.collectionSession === session) editorFeedback(elements.collectionFeedback, error.message, true);
+  } finally {
+    session.saving = false;
+  }
+}
+
 async function saveCollection(event) {
   event.preventDefault();
   const session = state.collectionSession;
-  if (!session || session.saving) return;
   const id = elements.collectionId.value;
-  const payload = {
-    name: elements.collectionName.value.trim(),
-    color: elements.collectionColor.value,
-    note: elements.collectionNote.value.trim()
-  };
+  if (!session || session.saving || state.pendingCollections.has(id)) return;
+  const draft = collectionDraft();
+  const payload = id ? { ...draft, updated_at: session.original.updated_at } : draft;
   try {
     session.saving = true;
+    if (id) state.pendingCollections.add(id);
+    editorFeedback(elements.collectionFeedback);
     const saved = await api(id ? `/collections/${encodeURIComponent(id)}` : "/collections", {
       method: id ? "PUT" : "POST",
       body: JSON.stringify(payload)
     });
     if (state.collectionSession === session && elements.collectionDialog.open) {
-      const unchanged = elements.collectionName.value.trim() === payload.name
-        && elements.collectionColor.value === payload.color && elements.collectionNote.value.trim() === payload.note;
-      if (unchanged) resetCollectionForm();
-      else if (!id) elements.collectionId.value = saved.id;
+      if (JSON.stringify(collectionDraft()) === JSON.stringify(draft)) resetCollectionForm();
+      else {
+        elements.collectionId.value = saved.id;
+        session.original = saved;
+        elements.collectionMerge.hidden = true;
+        editorFeedback(elements.collectionFeedback, "已保存上次提交的内容。之后的修改仍在表单中，请再次保存。");
+      }
     }
     await refreshAfterWrite(id ? "集合已更新" : "集合已创建");
   } catch (error) {
-    showToast(error.message, true);
+    if (state.collectionSession === session && elements.collectionDialog.open) {
+      elements.collectionMerge.hidden = !(id && (error.code === "collection_changed" || error.status === 428));
+      editorFeedback(elements.collectionFeedback, error.message, true);
+      if (error.code === "collection_name_taken") elements.collectionName.focus();
+    } else showToast(error.message, true);
   } finally {
+    if (id) state.pendingCollections.delete(id);
     session.saving = false;
   }
 }
@@ -4601,6 +4829,10 @@ async function handleCollectionManagerClick(event) {
   if (!row) return;
   const collection = state.collections.find((item) => item.id === row.dataset.collectionId);
   if (!collection) return;
+  if (state.pendingCollections.has(collection.id)) {
+    editorFeedback(elements.collectionFeedback, "正在保存集合更改，请稍候。");
+    return;
+  }
   if (event.target.closest("[data-collection-edit]")) {
     resetCollectionForm(collection);
     return;
@@ -4608,13 +4840,16 @@ async function handleCollectionManagerClick(event) {
   if (event.target.closest("[data-collection-delete]")) {
     if (!window.confirm(`删除集合“${collection.name}”？点位本身不会删除。`)) return;
     const session = state.collectionSession;
+    state.pendingCollections.add(collection.id);
     try {
       await api(`/collections/${encodeURIComponent(collection.id)}`, { method: "DELETE" });
       if (state.collectionSession === session && elements.collectionDialog.open
           && elements.collectionId.value === collection.id) resetCollectionForm();
       await refreshAfterWrite("集合已删除");
     } catch (error) {
-      showToast(error.message, true);
+      editorFeedback(elements.collectionFeedback, error.message, true);
+    } finally {
+      state.pendingCollections.delete(collection.id);
     }
   }
 }
@@ -5128,6 +5363,7 @@ function wireUi() {
     elements.collectionDialog.showModal();
   });
   elements.collectionForm.addEventListener("submit", saveCollection);
+  elements.collectionMerge.addEventListener("click", mergeCollectionDraft);
   elements.collectionManagerList.addEventListener("click", handleCollectionManagerClick);
   document.querySelectorAll("[data-collection-close]").forEach((button) => {
     button.addEventListener("click", () => elements.collectionDialog.close());

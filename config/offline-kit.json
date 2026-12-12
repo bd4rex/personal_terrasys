@@ -41,6 +41,7 @@
     "services/api/requirements.txt",
     "services/api/app/main.py",
     "services/postgis/migrations/009_gpx_import_receipts.sql",
+    "services/postgis/migrations/010_collection_revision.sql",
     "mcp/terrasys_mcp.py",
     "web/index.html"
   ],

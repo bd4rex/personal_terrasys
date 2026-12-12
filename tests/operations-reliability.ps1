@@ -40,7 +40,7 @@ function New-OperationFixture([string]$Name) {
   foreach ($relative in @('scripts', 'config/planetiler', 'raw', 'products/tiles/pmtiles', 'services', 'data/media', 'backups/sample')) {
     New-Item -ItemType Directory -Path (Join-Path $directory $relative) -Force | Out-Null
   }
-  foreach ($script in @('map-version-utils.ps1', 'recovery-checks.ps1', 'build-region-pack.ps1', 'build-region-details.ps1', 'write-region-manifest.ps1', 'region-pack.ps1', 'restore-terrasys.ps1', 'offline-kit-support.ps1')) {
+  foreach ($script in @('map-version-utils.ps1', 'recovery-checks.ps1', 'build-region-pack.ps1', 'build-region-details.ps1', 'write-region-manifest.ps1', 'region-pack.ps1', 'restore-terrasys.ps1', 'stop-terrasys.ps1', 'offline-kit-support.ps1')) {
     Copy-Item -LiteralPath (Join-Path $repository "scripts/$script") -Destination (Join-Path $directory "scripts/$script")
   }
   Copy-Item -LiteralPath (Join-Path $repository 'config/offline-kit.json') -Destination (Join-Path $directory 'config/offline-kit.json')
@@ -87,7 +87,26 @@ function docker {
   $global:LASTEXITCODE = 0
   if ($arguments[0] -eq 'image') { 'fixture-image'; return }
   if ($arguments -contains 'check-refs') { 'Nodes in ways missing: 0'; 'Members in relations missing: 0'; return }
+  if ($arguments[0] -eq 'inspect') {
+    $owner = if (Test-Path (Join-Path $fixture 'owner.fail')) { $fixture } else { Join-Path $fixture 'services' }
+    $labels = @{'com.docker.compose.project'='services';'com.docker.compose.project.working_dir'=$owner;'com.docker.compose.service'='postgis'}
+    $mounted = if (Test-Path (Join-Path $fixture 'volume.fail')) { 'other' } else { 'db' }
+    $id = if (Test-Path (Join-Path $fixture 'replaced.fail')) { 'e'*64 } else { 'a'*64 }
+    if ($arguments[1] -eq 'terrasys-api') {
+      $media = if (Test-Path (Join-Path $fixture 'bind.fail')) { $fixture } else { Join-Path $fixture 'data/media' }
+      return (@{Config=@{Labels=$labels};Mounts=@(@{Type='bind';Source=$media;Destination='/data/media'})} | ConvertTo-Json -Depth 6)
+    }
+    return (@{Id=$id;Config=@{Labels=$labels};Mounts=@(@{Name=$mounted;Destination='/var/lib/postgresql/data'})} | ConvertTo-Json -Depth 6)
+  }
+  if ($arguments[0] -eq 'start') { return }
+  if ($arguments[0] -eq 'ps') { return 'terrasys-api' }
   if ($arguments[0] -eq 'compose') {
+    if ($arguments -contains 'config') {
+      return (@{name='services';volumes=@{terrasys_postgis_data=@{name='db'}};services=@{
+        postgis=@{container_name='terrasys-postgis';volumes=@(@{target='/var/lib/postgresql/data';source='terrasys_postgis_data';type='volume'})}
+        api=@{volumes=@(@{target='/data/media';source=(Join-Path $fixture 'data/media');type='bind'})}
+      }} | ConvertTo-Json -Depth 6)
+    }
     if ($arguments -contains 'ps') {
       if (Test-Path -LiteralPath (Join-Path $fixture 'compose-ps.fail')) { $global:LASTEXITCODE = 1; return }
       'api'; 'martin'
@@ -100,10 +119,11 @@ function docker {
     return
   }
   if ($arguments[0] -eq 'cp') {
-    if ($arguments[1].StartsWith('terrasys-postgis:')) { [IO.File]::WriteAllBytes($arguments[2], (New-Object byte[] 2048)) }
+    if ($arguments[1].StartsWith(('a'*64)+':')) { [IO.File]::WriteAllBytes($arguments[2], (New-Object byte[] 2048)) }
     return
   }
   if ($arguments -contains 'pg_restore') {
+    if ($arguments -notcontains ('a'*64)) { throw 'Restore did not pin its target container ID.' }
     if ($arguments -notcontains '--single-transaction') { throw 'Restore must use a single transaction' }
     $applicationNames = @($arguments | Where-Object { $_.StartsWith('PGAPPNAME=') })
     if ($applicationNames.Count -ne 1) { throw 'Every restore and recovery connection must have a recoverable application name' }
@@ -169,6 +189,7 @@ switch ((Get-Content -Raw -LiteralPath (Join-Path $fixture 'mode')).Trim()) {
   'rollback' { & (Join-Path $fixture 'scripts/region-pack.ps1') -Action Rollback -PackId fixture }
   'restore' { & (Join-Path $fixture 'scripts/restore-terrasys.ps1') -BackupDirectory (Join-Path $fixture 'backups/sample') }
   'recover' { & (Join-Path $fixture 'scripts/restore-terrasys.ps1') -RecoverInterrupted }
+  'stop' { & (Join-Path $fixture 'scripts/stop-terrasys.ps1') }
 }
 '@ | Set-Content -LiteralPath (Join-Path $directory 'run.ps1')
   return $directory
@@ -360,6 +381,16 @@ finally { $lock.Dispose() }
   Assert-Operation (((Version-Hashes $fixture) -join ',') -eq $before) 'Interrupted commit recovery did not restore both original versions'
   $passed.Add('commit-cancel-and-idempotent-recovery')
 
+  foreach ($scenario in @('volume','owner','bind')) {
+    $fixture = New-OperationFixture "restore-identity-$scenario"
+    'true' | Set-Content -LiteralPath (Join-Path $fixture "$scenario.fail")
+    Assert-Operation ((Start-Fixture $fixture restore) -ne 0) "Restore accepted a mismatched $scenario"
+    $calls = Get-Content -Raw -LiteralPath (Join-Path $fixture 'docker.calls')
+    Assert-Operation ($calls -notmatch '"stop"|pg_restore|pg_dump') "Wrong $scenario stopped services or accessed SQL"
+    Assert-Operation (Test-Path -LiteralPath (Join-Path $fixture 'data/media/original.txt')) 'Original media was changed'
+    $passed.Add("restore-reject-$scenario")
+  }
+
   foreach ($scenario in @('suspend', 'compose-ps', 'compose-stop')) {
     $fixture = New-OperationFixture "restore-early-$scenario-failure"
     'true' | Set-Content -LiteralPath (Join-Path $fixture 'strict.mode')
@@ -415,6 +446,14 @@ finally { $lock.Dispose() }
     Assert-Operation (Test-Path -LiteralPath (Join-Path $fixture 'data/restore-recovery/active.json')) 'Interrupted restore lacks recovery state'
     $interruptedState = Get-Content -Raw -LiteralPath (Join-Path $fixture 'data/restore-recovery/active.json') | ConvertFrom-Json
     Assert-Operation ([bool]$interruptedState.workerWasRunning) 'Interrupted restore lost the original worker state'
+    Assert-Operation ((Start-Fixture $fixture stop) -eq 0) 'Interrupted install could not stop without removing the database'
+    $calls = Get-Content -Raw -LiteralPath (Join-Path $fixture 'docker.calls')
+    Assert-Operation ($calls -match 'advanced","stop' -and $calls -notmatch '"down"') 'Shutdown removed the pinned recovery container'
+    $changed = Join-Path $fixture 'replaced.fail'
+    'true' | Set-Content -LiteralPath $changed
+    Assert-Operation ((Start-Fixture $fixture recover) -ne 0) 'Recovery accepted a replacement container ID'
+    Assert-Operation (Test-Path -LiteralPath (Join-Path $fixture 'data/restore-recovery/active.json')) 'Recovery discarded the original checkpoint'
+    Remove-Item -LiteralPath $changed
     'true' | Set-Content -LiteralPath (Join-Path $fixture 'recovery.pause')
     $null = Start-Fixture $fixture recover -Pause
     Assert-Operation (Test-Path -LiteralPath (Join-Path $fixture 'data/restore-recovery/active.json')) 'Interrupted recovery erased the recovery journal'

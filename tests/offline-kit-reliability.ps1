@@ -94,6 +94,17 @@ try {
   Write-FixtureFile $missing
   Write-KitManifest $kit
   & $verify -KitDirectory $kit | Out-Null
+  # Older startup helpers do not accept the verified-file snapshot used on resume.
+  $legacyStartup = Join-Path $payload 'scripts/start-terrasys.ps1'
+  Write-FixtureFile $legacyStartup 'param([IO.FileStream]$RecoveryLease, [string]$RecoveryKit)'
+  Write-KitManifest $kit
+  $legacyCheck = & $verify -KitDirectory $kit
+  Assert-KitTest (-not $legacyCheck.ProjectComplete) 'An old startup script was allowed to enter full recovery.'
+  function docker { throw 'Legacy extraction invoked Docker.' }
+  $extraction = Join-Path $testRoot 'legacy-extract'
+  & (Join-Path $fixtureRoot 'scripts/restore-offline-kit.ps1') -KitDirectory $kit -TargetDirectory $extraction -PrepareOnly -SkipImageLoad
+  Assert-KitTest (Test-Path -LiteralPath (Join-Path $extraction 'backups/fixture/terrasys.dump')) 'Legacy verified personal data was not extractable.'
+  Assert-KitTest (-not (Test-Path -LiteralPath (Join-Path $extraction 'data/restore-recovery/offline.json'))) 'Extraction started an offline recovery transaction.'
   # Run the actual refresh twice: verification.json must never hash itself into the next manifest.
   & (Join-Path $fixtureRoot "scripts/refresh-offline-kit.ps1") -KitDirectory $kit -SkipDockerImages | Out-Null
   & (Join-Path $fixtureRoot "scripts/refresh-offline-kit.ps1") -KitDirectory $kit -SkipDockerImages | Out-Null

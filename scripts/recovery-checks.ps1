@@ -49,9 +49,74 @@ function Assert-TerraSysRestoredMedia {
   return $references.files.Count
 }
 
+function Assert-RecoveryPacks([object[]]$Expected, [object[]]$Actual) {
+  $ids = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+  foreach ($pack in $Expected) {
+    if (-not $pack.id -or -not $ids.Add([string]$pack.id)) { throw 'Invalid region pack list in the kit.' }
+  }
+  foreach ($pack in $Actual) {
+    if (-not $pack.sizeMatches -or -not $ids.Remove([string]$pack.id)) {
+      throw "Restored region pack is incomplete or unexpected: $($pack.id)"
+    }
+  }
+  if ($ids.Count) { throw "Missing archived region pack(s): $($ids -join ', ')" }
+}
+
+function Get-TerraSysPersonalRestoreTarget {
+  # Must run from this installation's services directory. Compose's default
+  # project name is shared by every checkout. Check the actual bind mounts too.
+  param([string]$Root, [object]$Expected)
+  $raw = docker compose config --format json
+  if ($LASTEXITCODE -ne 0 -or -not $raw) { throw 'Cannot resolve the personal restore project.' }
+  $config = ($raw -join '') | ConvertFrom-Json
+  $servicesPath = Join-Path $Root 'services'
+  $mediaPath = Join-Path $Root 'data/media'
+  $media = @($config.services.api.volumes | Where-Object { $_.target -eq '/data/media' })
+  $db = @($config.services.postgis.volumes | Where-Object { $_.target -eq '/var/lib/postgresql/data' })
+  $volume = [string]$config.volumes.terrasys_postgis_data.name
+  if (-not $config.name -or $config.services.postgis.container_name -cne 'terrasys-postgis' -or
+      $db.Count -ne 1 -or $db[0].type -ne 'volume' -or $db[0].source -cne 'terrasys_postgis_data' -or -not $volume -or
+      $media.Count -ne 1 -or $media[0].type -ne 'bind' -or -not (Test-TerraSysDockerHostPath $mediaPath $media[0].source)) {
+    throw 'Unexpected database or media configuration for personal restore.'
+  }
+  $raw = docker inspect terrasys-postgis
+  if ($LASTEXITCODE -ne 0 -or -not $raw) { throw 'Cannot inspect PostGIS. Start this installation before restoring.' }
+  $container = (($raw -join '') | ConvertFrom-Json)[0]
+  $labels = $container.Config.Labels
+  $mounted = @($container.Mounts | Where-Object { $_.Destination -eq '/var/lib/postgresql/data' })
+  if ([string]$container.Id -cnotmatch '^[a-f0-9]{64}$' -or $mounted.Count -ne 1 -or $mounted[0].Name -cne $volume -or
+      $labels.'com.docker.compose.service' -cne 'postgis' -or $labels.'com.docker.compose.project' -cne $config.name -or
+      -not (Test-TerraSysDockerHostPath $servicesPath $labels.'com.docker.compose.project.working_dir')) {
+    throw 'PostGIS does not belong to this installation or its configured volume.'
+  }
+  $target = [ordered]@{project=$config.name; directory=$servicesPath; media=$mediaPath; volume=$volume; container=$container.Id}
+  if ($Expected) {
+    foreach ($field in $target.Keys) {
+      if ($Expected.$field -cne $target[$field]) { throw "Personal restore target changed: $field. Checkpoint retained." }
+    }
+  }
+  $existing = @(docker ps -a --filter 'name=^/terrasys-api$' --format '{{.Names}}')
+  if ($LASTEXITCODE -ne 0) { throw 'Cannot inspect API ownership for personal restore.' }
+  if ('terrasys-api' -in $existing) {
+    $raw = docker inspect terrasys-api
+    if ($LASTEXITCODE -ne 0 -or -not $raw) { throw 'Cannot inspect API media mount.' }
+    $api = (($raw -join '') | ConvertFrom-Json)[0]
+    $actual = @($api.Mounts | Where-Object { $_.Destination -eq '/data/media' })
+    if ($actual.Count -ne 1 -or $actual[0].Type -ne 'bind' -or
+        -not (Test-TerraSysDockerHostPath $mediaPath $actual[0].Source) -or
+        $api.Config.Labels.'com.docker.compose.project' -cne $config.name -or
+        -not (Test-TerraSysDockerHostPath $servicesPath $api.Config.Labels.'com.docker.compose.project.working_dir')) {
+      throw 'API media mount does not belong to this installation.'
+    }
+  }
+  return [pscustomobject]$target
+}
+
 function Assert-TerraSysRecoveryEnvironment {
   foreach ($name in @('POSTGIS_VOLUME_NAME','NOMINATIM_VOLUME_NAME','OSM_CARTO_VOLUME_NAME','VALHALLA_DATA_PATH',
-      'COMPOSE_FILE','COMPOSE_ENV_FILES','COMPOSE_PROJECT_NAME','COMPOSE_PROFILES')) {
+      'COMPOSE_FILE','COMPOSE_ENV_FILES','COMPOSE_PROJECT_NAME','COMPOSE_PROFILES','COMPOSE_DISABLE_ENV_FILE',
+      'POSTGRES_PASSWORD','NOMINATIM_PASSWORD','VALHALLA_FORCE_REBUILD','VALHALLA_IGNORE_PBF',
+      'TERRASYS_HTTP_PORT','TERRASYS_BIND_ADDRESS','TERRASYS_API_UID','TERRASYS_API_GID','OSM_CARTO_IMAGE','NOMINATIM_IMAGE')) {
     if ([Environment]::GetEnvironmentVariable($name)) { throw "Remove the $name override before isolated recovery." }
   }
 }
@@ -85,7 +150,7 @@ function Assert-TerraSysRecoveryVolume {
 function Assert-TerraSysRecoveryCompose {
   # Resolve the effective configuration in the services directory. This covers
   # the environment, project defaults and the verified local image overrides.
-  param([string]$Root, [object]$Recovery)
+  param([string]$Root, [object]$Recovery, [string]$Password, [string]$NominatimPassword)
   Assert-TerraSysRecoveryEnvironment
   $existing = @(docker ps -a --format '{{.Names}}')
   if ($LASTEXITCODE -ne 0) { throw 'Cannot inspect existing recovery containers.' }
@@ -124,14 +189,32 @@ function Assert-TerraSysRecoveryCompose {
   }
   $media = @($config.services.api.volumes | Where-Object { $_.target -eq '/data/media' })
   if ($media.Count -ne 1 -or $media[0].type -ne 'bind' -or
-      [IO.Path]::GetFullPath($media[0].source) -cne [IO.Path]::GetFullPath((Join-Path $Root 'data/media'))) {
+      -not (Test-TerraSysDockerHostPath (Join-Path $Root 'data/media') $media[0].source)) {
     throw 'Unexpected media bind mount in recovery configuration.'
   }
   $routing = @($config.services.valhalla.volumes | Where-Object { $_.target -eq '/custom_files' })
   if ($routing.Count -ne 1 -or $routing[0].type -ne 'bind' -or
-      [IO.Path]::GetFullPath($routing[0].source) -cne [IO.Path]::GetFullPath((Join-Path $Root 'products/routing/valhalla'))) {
+      -not (Test-TerraSysDockerHostPath (Join-Path $Root 'products/routing/valhalla') $routing[0].source)) {
     throw 'Unexpected routing bind mount in recovery configuration.'
   }
+  $connection = "postgres://gis:${Password}@postgis:5432/terrasys"
+  if (-not $Password -or $config.services.postgis.environment.POSTGRES_PASSWORD -cne $Password -or
+      $config.services.api.environment.DATABASE_URL -cne $connection -or
+      $config.services.martin.environment.DATABASE_URL -cne $connection -or
+      -not $NominatimPassword -or $config.services.nominatim.environment.NOMINATIM_PASSWORD -cne $NominatimPassword -or
+      [string]$config.services.valhalla.environment.force_rebuild -ne 'False' -or
+      [string]$config.services.valhalla.environment.use_tiles_ignore_pbf -ne 'True') {
+    throw 'Unexpected database credentials or routing rebuild settings in recovery configuration.'
+  }
+  $ports = @($config.services.web.ports | Where-Object { $_.target -eq 80 -and $_.protocol -eq 'tcp' })
+  if ($ports.Count -ne 1 -or [string]$ports[0].published -notmatch '^\d{1,5}$' -or
+      [int]$ports[0].published -lt 1 -or [int]$ports[0].published -gt 65535) { throw 'Unexpected Web port in recovery configuration.' }
+  $address = [string]$ports[0].host_ip
+  if ($address -in @('', '0.0.0.0')) { $address = '127.0.0.1' }
+  if ($address -eq '::') { $address = '::1' }
+  $ip = $null
+  if (-not [Net.IPAddress]::TryParse($address, [ref]$ip)) { throw 'Invalid recovery Web bind address.' }
+  return ([UriBuilder]::new('http', $ip.ToString(), [int]$ports[0].published)).Uri.GetLeftPart([UriPartial]::Authority)
 }
 
 function Restore-TerraSysIndexVolume {

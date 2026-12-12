@@ -1,7 +1,8 @@
 param(
   [switch]$NoBuild,
   [IO.FileStream]$RecoveryLease,
-  [string]$RecoveryKit
+  [string]$RecoveryKit,
+  [object]$RecoveryFiles
 )
 
 $ErrorActionPreference = "Stop"
@@ -295,10 +296,11 @@ foreach ($file in @(
 Push-Location $services
 try {
   $noPull = @()
+  $databaseContainer = 'terrasys-postgis'
   if ($RecoveryLease) {
     $recovery.envHash = (Get-FileHash -LiteralPath $envFile).Hash
     Write-TerraSysMapJournal $offlinePath $recovery
-    Assert-TerraSysRecoveryCompose $root $recovery
+    $recoveryUrl = Assert-TerraSysRecoveryCompose $root $recovery $password $nominatimPasswordLine.Substring('NOMINATIM_PASSWORD='.Length)
     $noPull = @('--pull','never','--no-build')
   }
   docker compose up -d @noPull postgis | Out-Host
@@ -309,6 +311,10 @@ try {
     $dbInfo = docker inspect terrasys-postgis
     if ($LASTEXITCODE -ne 0) { throw 'Could not inspect recovery PostGIS.' }
     $dbContainer = (($dbInfo -join '') | ConvertFrom-Json)[0]
+    if ([string]$dbContainer.Id -cnotmatch '^[0-9a-f]{64}$' -or $dbContainer.Config.Labels.'terrasys.recovery' -ne $recovery.id) {
+      throw 'Unexpected recovery database identity.'
+    }
+    $databaseContainer = $dbContainer.Id
     $dbMount = @($dbContainer.Mounts | Where-Object { $_.Destination -eq '/var/lib/postgresql/data' })
     if ($dbMount.Count -ne 1 -or $dbMount[0].Name -cne 'services_terrasys_postgis_data' -or $dbContainer.Image -ne $recovery.images.postgis) {
       throw 'Unexpected recovery database mount or image.'
@@ -318,13 +324,13 @@ try {
   for ($attempt = 0; $attempt -lt 30; $attempt++) {
     # The image's initialization server listens on its Unix socket only. A TCP
     # probe becomes ready after init scripts finish and the final server starts.
-    docker exec terrasys-postgis pg_isready -h 127.0.0.1 -U gis -d terrasys *> $null
+    docker exec $databaseContainer pg_isready -h 127.0.0.1 -U gis -d terrasys *> $null
     if ($LASTEXITCODE -eq 0) { $ready = $true; break }
     Start-Sleep -Seconds 1
   }
   if (-not $ready) { throw "PostGIS did not become ready." }
 
-  docker exec terrasys-postgis psql -v ON_ERROR_STOP=1 -U gis -d terrasys -c `
+  docker exec $databaseContainer psql -v ON_ERROR_STOP=1 -U gis -d terrasys -c `
     "ALTER ROLE gis PASSWORD '$sqlPassword'" | Out-Host
   if ($LASTEXITCODE -ne 0) { throw "Could not synchronize the PostGIS password." }
   if ($RecoveryLease) {
@@ -341,7 +347,7 @@ try {
     }
     else {
       # The target may have changed while an operator resolved a later failure.
-      $null = Assert-TerraSysRestoredMedia -Container terrasys-postgis -MediaRoot (Join-Path $root 'data/media')
+      $null = Assert-TerraSysRestoredMedia -Container $databaseContainer -MediaRoot (Join-Path $root 'data/media')
     }
     Restore-TerraSysRecoveryIndexes -Root $root -Kit $RecoveryKit -Recovery $recovery -Journal $offlinePath
     if ($advancedReady) {
@@ -353,6 +359,19 @@ try {
     }
   }
   else { & (Join-Path $PSScriptRoot "migrate-terrasys.ps1") }
+  if ($RecoveryLease) {
+    # Verify immutable map files again at handoff after any long index work.
+    $expectedKit = Get-Content -Encoding UTF8 -Raw -LiteralPath (Join-Path $RecoveryKit 'kit-info.json') | ConvertFrom-Json
+    if (-not $RecoveryFiles) { throw 'Missing verified recovery manifest.' }
+    foreach ($relative in $RecoveryFiles.Keys) {
+      if ($relative -notlike 'products/tiles/pmtiles/*') { continue }
+      $file = Join-Path $root $relative
+      if (-not (Test-Path -LiteralPath $file -PathType Leaf) -or
+          (Get-FileHash -LiteralPath $file).Hash -ne $RecoveryFiles[$relative].SHA256) {
+        throw "Recovered map changed before publication: $relative"
+      }
+    }
+  }
   if ($NoBuild) {
     if ($RecoveryLease) { $noPull += @('--wait','--wait-timeout','300') }
     docker compose @profileArguments up -d @noPull | Out-Host
@@ -364,7 +383,7 @@ try {
   if ($RecoveryLease) {
     # Keep recovery resumable if a published endpoint still fails its checks.
     # The worker starts only after the recovery journal has been released.
-    & (Join-Path $PSScriptRoot 'health-check.ps1') | Out-Host
+    & (Join-Path $PSScriptRoot 'health-check.ps1') -RecoveryInfo $expectedKit -BaseUrl $recoveryUrl | Out-Host
     if ($advancedReady) { Remove-Item -LiteralPath $initialIndex -Force }
     Remove-Item -LiteralPath $offlinePath -Force
   }
@@ -437,7 +456,8 @@ Write-Host ""
 Write-Host "TerraSys is starting."
 Write-Host "Advanced offline engines: $(if ($advancedReady) { 'enabled' } else { 'not prepared' })"
 Write-Host "Maintenance worker: enabled"
-Write-Host "Map: http://${displayHost}:$httpPort/"
+if ($RecoveryLease) { Write-Host "Map: $recoveryUrl/" }
+else { Write-Host "Map: http://${displayHost}:$httpPort/" }
 Write-Host "Health: run ./terrasys.sh health (Linux) or health-check.cmd (Windows)"
 }
 finally { if ($serviceLock) { $serviceLock.Dispose() } }

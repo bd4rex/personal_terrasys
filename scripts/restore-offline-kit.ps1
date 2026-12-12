@@ -100,11 +100,19 @@ try {
       throw 'The recovery journal does not match this kit and target.'
     }
     if ($recovery.copied) {
-      # Never execute a changed helper or compose definition from a partial
-      # install. The database import revalidates its own dump and media.
+      # Check every immutable payload file, including the regional maps and
+      # details. Routing runtime settings and the local Carto volume label
+      # may be rewritten by their services after extraction.
       foreach ($relative in $files.Keys) {
-        if ($relative -notmatch '^(scripts|services|config|web/config|backups)/') { continue }
         $path = Join-Path $target $relative
+        if ($relative -eq 'products/osm-carto/osm-carto.manifest.json' -and $recovery.cartoRestored) {
+          # Restore the immutable source declaration. The local volume name
+          # is applied again when reconciling the recovered Carto volume.
+          Copy-Item -LiteralPath (Join-Path $payload $relative) -Destination $path -Force
+        }
+        if ($relative -in @('products/routing/valhalla/valhalla.json','products/routing/valhalla/file_hashes.txt') -and
+            $recovery.nominatimRestored -and (Test-Path -LiteralPath $path -PathType Leaf) -and
+            (Get-Item -LiteralPath $path).Length -gt 0) { continue }
         if (-not (Test-Path -LiteralPath $path -PathType Leaf) -or (Get-FileHash -LiteralPath $path).Hash -ne $files[$relative].SHA256) {
           throw "Restored file changed before resume: $relative"
         }
@@ -140,7 +148,7 @@ try {
   Write-TerraSysMapJournal $journal $recovery
 
   Request-IndexValidation
-  & (Join-Path $target 'scripts/start-terrasys.ps1') -NoBuild -RecoveryLease $lease -RecoveryKit $kit
+  & (Join-Path $target 'scripts/start-terrasys.ps1') -NoBuild -RecoveryLease $lease -RecoveryKit $kit -RecoveryFiles $files
 }
 finally { $lease.Dispose() }
 

@@ -13,13 +13,14 @@ import uuid
 import zipfile
 from array import array
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from functools import lru_cache
 from io import BytesIO
 from pathlib import Path
 from threading import Lock, Thread
 from time import sleep
-from typing import Any
+from typing import Any, Iterator
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
@@ -28,14 +29,14 @@ from defusedxml import ElementTree
 from fastapi import FastAPI, File, Header, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse, Response
 from PIL import Image
-from psycopg.errors import ForeignKeyViolation
+from psycopg.errors import ForeignKeyViolation, UniqueViolation
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool
 from pydantic import BaseModel, Field, ValidationError, field_validator
-from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import Request as StarletteRequest
+from starlette.types import Receive, Scope, Send
 
 from app.personal_export import gpx_document
 from app.live_layers import live_layers
@@ -76,7 +77,7 @@ OSM_CARTO_URL = os.environ.get("OSM_CARTO_URL", "http://osm-carto:80").rstrip("/
 MAINTENANCE_ROOT = Path(os.environ.get("MAINTENANCE_ROOT", "/data/maintenance"))
 RESOURCE_INVENTORY_CACHE_PATH = MAINTENANCE_ROOT / "resource-inventory-cache.json"
 RESOURCE_INVENTORY_REVISION_PATH = MAINTENANCE_ROOT / "resource-inventory-revision.json"
-RESOURCE_INVENTORY_SCHEMA = 5
+RESOURCE_INVENTORY_SCHEMA = 6
 MAP_PACK_STATE_PATH = MAINTENANCE_ROOT / "map-pack-state.json"
 SHARED_INDEX_STATE_PATH = MAINTENANCE_ROOT / "shared-index-state.json"
 MAX_MEDIA_BYTES = 50 * 1024 * 1024
@@ -181,6 +182,10 @@ class CollectionInput(BaseModel):
     name: str = Field(min_length=1, max_length=100)
     color: str = Field(default="#267352", pattern=r"^#[0-9A-Fa-f]{6}$")
     note: str = Field(default="", max_length=2000)
+
+
+class CollectionUpdate(CollectionInput):
+    updated_at: datetime | None = None
 
 
 class TrackInput(BaseModel):
@@ -496,13 +501,15 @@ def maintenance_jobs() -> list[dict[str, Any]]:
 
 def queue_lightweight_region_derivatives(trigger: str) -> list[str]:
     queued: list[str] = []
-    active_resource_ids = {
+    # A running sync may have read the previous enabled set already. Only a
+    # waiting sync can be shared by all pending changes.
+    pending_resource_ids = {
         str(job.get("resourceId"))
         for job in maintenance_jobs()
-        if job.get("status") in {"queued", "running"}
+        if job.get("status") == "queued" and not job.get("cancelRequested")
     }
     for resource_id, label in (("terrain", "全球地形与等高线"), ("weather", "天气快照"), ("nautical", "航海参考")):
-        if resource_id in active_resource_ids:
+        if resource_id in pending_resource_ids:
             continue
         now = datetime.now().astimezone().isoformat()
         job_id = uuid.uuid4().hex
@@ -1634,6 +1641,30 @@ def pack_file(url: str) -> Path:
     return MAP_PACK_ROOT / filename
 
 
+@contextmanager
+def map_scope_lock() -> Iterator[None]:
+    # Same lock file as Enter-TerraSysMapScope. The OS releases it even when
+    # the worker or the API exits in the middle of a request.
+    path = MAINTENANCE_ROOT / "map-scope.lock"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        stream = path.open("a+b")
+    except PermissionError as exc:
+        raise HTTPException(status_code=409, detail="Map scope is busy") from exc
+    with stream:
+        try:
+            if os.name == "nt":
+                import msvcrt
+                stream.seek(0)
+                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise HTTPException(status_code=409, detail="Map scope is busy") from exc
+        yield
+
+
 def map_pack_preferences() -> dict[str, Any]:
     stored = read_json_file(MAP_PACK_STATE_PATH) or {}
     disabled = stored.get("disabledPackIds", [])
@@ -1702,6 +1733,7 @@ def resource_inventory_revision() -> str:
             "mapPacks": signatures,
             "preferences": state_signature,
             "sharedIndex": file_revision(SHARED_INDEX_STATE_PATH),
+            "carto": file_revision(OSM_CARTO_MANIFEST_PATH),
             "capabilityManifest": file_revision(CAPABILITY_MANIFEST_PATH),
             "elevation": elevation_revision(),
             "kits": offline_kit_revision(),
@@ -2103,12 +2135,40 @@ def list_map_pack_boundaries(request: StarletteRequest) -> Response:
     return cached_json_response(request, content, etag)
 
 
-def build_map_pack_payload() -> dict[str, Any]:
+def carto_online() -> bool:
+    return (OSM_CARTO_MANIFEST_PATH.is_file()
+            and not (MAINTENANCE_ROOT / "osm-carto-switch.json").exists()
+            and upstream_available(OSM_CARTO_URL, "/"))
+
+
+def carto_scope(manifest: dict[str, Any], enabled_sources: dict[str, str]) -> tuple[set[str], set[str], bool]:
+    source = manifest.get("source") if isinstance(manifest.get("source"), dict) else {}
+    declared = {str(item) for item in (source.get("regions") or []) if item}
+    inputs = {
+        str(item["id"]): str(item.get("sha256") or "").lower()
+        for item in (source.get("inputs") or []) if isinstance(item, dict) and item.get("id")
+    }
+    # A legacy list of ids alone cannot prove that the renderer has caught
+    # up with an update or rollback. Use vector tiles until the next rebuild.
+    verified = {
+        pack_id for pack_id, digest in inputs.items()
+        if pack_id in declared and digest and enabled_sources.get(pack_id, "").lower() == digest
+    }
+    return declared, verified, bool(verified) and verified == declared == set(inputs) == set(enabled_sources)
+
+
+def available_carto_packs(packs: list[dict[str, Any]], online: bool) -> list[str]:
+    if not online:
+        return []
+    enabled = {str(pack["id"]): str(pack.get("sourceSha256") or "") for pack in packs if pack["enabled"]}
+    _, current, _ = carto_scope(read_json_file(OSM_CARTO_MANIFEST_PATH) or {}, enabled)
+    return sorted(current)
+
+
+def build_map_pack_payload(carto_ready: bool | None = None) -> dict[str, Any]:
     catalog = map_catalog()
     packs = map_pack_states(catalog)
-    osm_carto_manifest = read_json_file(OSM_CARTO_MANIFEST_PATH) or {}
-    osm_carto_source = osm_carto_manifest.get("source") if isinstance(osm_carto_manifest.get("source"), dict) else {}
-    osm_carto_pack_ids = sorted({str(pack_id) for pack_id in osm_carto_source.get("regions", []) if pack_id})
+    osm_carto_pack_ids = available_carto_packs(packs, carto_online() if carto_ready is None else carto_ready)
     datasets_by_id = {str(item.get("id")): item for item in catalog["datasets"]}
     upstream = read_json_file(MAINTENANCE_ROOT / "upstream-state.json") or {}
     upstream_sources = upstream.get("sources") if isinstance(upstream.get("sources"), dict) else {}
@@ -2121,12 +2181,13 @@ def build_map_pack_payload() -> dict[str, Any]:
         sequence_relation = source_sequence_relation(remote_sequence, installed_sequence)
         pack["upstreamSourceSequence"] = remote_sequence or None
         pack["upstreamSourceUpdatedAt"] = remote.get("timestamp")
-        pack["lastCheckedAt"] = remote.get("checkedAt") or upstream.get("checkedAt")
+        pack["lastCheckedAt"] = remote.get("failedAt") or remote.get("checkedAt") or upstream.get("checkedAt")
         pack["updateError"] = remote.get("error")
-        if pack["installed"] and sequence_relation is not None:
+        if pack["installed"] and sequence_relation is not None and not pack["updateError"]:
             pack["updateAvailable"] = sequence_relation > 0
             pack["updateStatus"] = "upstream" if sequence_relation > 0 else "current" if sequence_relation == 0 else "local-newer"
         elif pack["installed"]:
+            pack["updateAvailable"] = False
             pack["updateStatus"] = "unknown"
     provinces = [pack for pack in packs if pack["kind"] == "province"]
     return {
@@ -2166,26 +2227,25 @@ def map_pack_payload_revision() -> tuple[Any, ...]:
         ),
         elevation_revision(),
         file_revision(MAINTENANCE_ROOT / "upstream-state.json"),
-        file_revision(OSM_CARTO_MANIFEST_PATH),
     )
 
 
 @lru_cache(maxsize=4)
-def cached_map_pack_payload(_revision: tuple[Any, ...]) -> tuple[bytes, str]:
-    content = json.dumps(build_map_pack_payload(), ensure_ascii=False, separators=(",", ":"), default=str).encode("utf-8")
+def cached_map_pack_payload(_revision: tuple[Any, ...], carto_ready: bool) -> tuple[bytes, str]:
+    content = json.dumps(build_map_pack_payload(carto_ready), ensure_ascii=False, separators=(",", ":"), default=str).encode("utf-8")
     return content, f'"{hashlib.sha256(content).hexdigest()}"'
 
 
 @app.get("/map-packs")
 def list_map_packs(request: StarletteRequest) -> Response:
-    content, etag = cached_map_pack_payload(map_pack_payload_revision())
+    content, etag = cached_map_pack_payload(map_pack_payload_revision(), carto_online())
     return cached_json_response(request, content, etag)
 
 
 def warm_map_catalog_caches() -> None:
     sleep(5)
     try:
-        cached_map_pack_payload(map_pack_payload_revision())
+        cached_map_pack_payload(map_pack_payload_revision(), carto_online())
         cached_map_pack_boundaries(map_pack_boundary_revision())
     except Exception:
         pass
@@ -2194,6 +2254,7 @@ def warm_map_catalog_caches() -> None:
 @app.on_event("startup")
 def schedule_map_catalog_cache_warmup() -> None:
     live_layers.start()
+    Thread(target=prune_expired_exports, name="export-cleanup", daemon=True).start()
     Thread(target=retry_media_cleanup, name="media-cleanup", daemon=True).start()
     Thread(target=warm_map_catalog_caches, name="map-catalog-warmup", daemon=True).start()
 
@@ -2205,6 +2266,22 @@ def stop_live_layer_receivers() -> None:
 
 @app.put("/map-packs/{pack_id}/activation")
 def update_map_pack_activation(pack_id: str, payload: MapPackActivationInput) -> dict[str, Any]:
+    with MAINTENANCE_ENQUEUE_LOCK, map_scope_lock():
+        return change_map_pack_activation(pack_id, payload.enabled)
+
+
+def require_remaining_map(pack: dict[str, Any], installed: list[dict[str, Any]], jobs: list[dict[str, Any]]) -> None:
+    if not pack.get("enabled"):
+        return
+    removing = {
+        job.get("resourceId") for job in jobs
+        if job.get("action") == "remove" and job.get("status") in {"queued", "running"}
+    }
+    if not any(item["enabled"] and item["id"] != pack["id"] and item["id"] not in removing for item in installed):
+        raise HTTPException(status_code=409, detail="At least one installed map pack must remain enabled")
+
+
+def change_map_pack_activation(pack_id: str, enabled: bool) -> dict[str, Any]:
     catalog = map_catalog()
     installed_states = installed_map_pack_states(catalog)
     packs = {str(pack["id"]): pack for pack in installed_states}
@@ -2213,12 +2290,12 @@ def update_map_pack_activation(pack_id: str, payload: MapPackActivationInput) ->
         raise HTTPException(status_code=404, detail="Map pack not found")
     if not pack["installed"]:
         raise HTTPException(status_code=409, detail="Only installed map packs can be activated or deactivated")
-    if any(job.get("resourceId") == pack_id and job.get("status") in {"queued", "running"} for job in maintenance_jobs()):
+    jobs = maintenance_jobs()
+    if any(job.get("resourceId") == pack_id and job.get("status") in {"queued", "running"} for job in jobs):
         raise HTTPException(status_code=409, detail="Map pack activation cannot change while a maintenance task is active")
-    enabled_installed = [item for item in packs.values() if item["installed"] and item["enabled"]]
-    if not payload.enabled and pack["enabled"] and len(enabled_installed) <= 1:
-        raise HTTPException(status_code=409, detail="At least one installed map pack must remain enabled")
-    set_map_pack_enabled(pack_id, payload.enabled)
+    if not enabled:
+        require_remaining_map(pack, installed_states, jobs)
+    set_map_pack_enabled(pack_id, enabled)
     queued_derivatives = queue_lightweight_region_derivatives(f"map-pack-activation:{pack_id}")
     updated = map_pack_state(
         next(item for item in catalog["datasets"] if str(item.get("id")) == pack_id),
@@ -2327,7 +2404,30 @@ def cache_inventory(precomputed: dict[str, dict[str, int]] | None = None) -> lis
 
 
 def offline_kit_usage() -> dict[str, int]:
-    return directory_usage(OFFLINE_KIT_ROOT)
+    try:
+        return directory_usage(OFFLINE_KIT_ROOT)
+    except OSError:
+        return {"bytes": 0, "files": 0}
+
+
+def offline_kit_status() -> tuple[str, str]:
+    try:
+        kits = [p for p in OFFLINE_KIT_ROOT.iterdir() if not p.name.startswith(".") and p.is_dir()]
+        failed = verified = ready = 0
+        for kit in kits:
+            if kit.name.endswith(".failed"):
+                failed += 1
+            elif offline_kit_is_verified(kit):
+                verified += 1
+                receipt = read_json_file(kit / "verification.json") or {}
+                if (receipt.get("rebuildReady") is True and "rebuild-ready" in (receipt.get("capabilities") or [])
+                        and (kit / "docker" / "terrasys-images.tar").is_file()):
+                    ready += 1
+    except OSError:
+        return "warning", "恢复包目录暂不可读，请检查备份盘后重试"
+    pending = len(kits) - verified - failed
+    return ("ready" if ready and not failed and not pending else "warning",
+            f"{len(kits)} 个恢复包 · {ready} 个可重建 · {verified} 个已验证 · {pending} 个待验证 · {failed} 个失败")
 
 
 def sha256_file(path: Path) -> str:
@@ -2365,7 +2465,7 @@ def declared_file_state(
 def offline_kit_is_verified(kit_path: Path) -> bool:
     manifest_path = kit_path / "manifest.json"
     verification = read_json_file(kit_path / "verification.json") or {}
-    if verification.get("schemaVersion") != 2 or not verification.get("capabilities"):
+    if verification.get("schemaVersion") != 3 or not verification.get("capabilities"):
         return False
     if not manifest_path.is_file() or verification.get("status") != "verified":
         return False
@@ -2442,8 +2542,8 @@ def build_resource_inventory(check_upstream: bool = False) -> dict[str, Any]:
         remote_sequence = str(remote_state.get("sequenceNumber") or "")
         local_sequence = str(pack.get("sourceSequence") or "")
         sequence_relation = source_sequence_relation(remote_sequence, local_sequence)
-        checked_at = remote_state.get("checkedAt") or upstream_cache.get("checkedAt")
-        if sequence_relation is not None:
+        checked_at = remote_state.get("failedAt") or remote_state.get("checkedAt") or upstream_cache.get("checkedAt")
+        if sequence_relation is not None and not remote_state.get("error"):
             pack["updateAvailable"] = sequence_relation > 0
             pack["updateStatus"] = "upstream" if sequence_relation > 0 else "current" if sequence_relation == 0 else "local-newer"
             pack["upstreamSourceSequence"] = remote_sequence
@@ -2475,10 +2575,12 @@ def build_resource_inventory(check_upstream: bool = False) -> dict[str, Any]:
         "weather": WEATHER_RESOURCE_ROOT, "nautical": NAUTICAL_RESOURCE_ROOT, "overview": OVERVIEW_RESOURCE_ROOT,
         "terrain_cache": TERRAIN_CACHE_ROOT, "osm_carto_cache": OSM_CARTO_CACHE_ROOT,
         "media": MEDIA_ROOT, "backup": BACKUP_ROOT,
-        "build_cache": BUILD_CACHE_ROOT, "offline": OFFLINE_KIT_ROOT,
+        "build_cache": BUILD_CACHE_ROOT,
     }
     with ThreadPoolExecutor(max_workers=8, thread_name_prefix="resource-usage") as executor:
+        offline_usage = executor.submit(offline_kit_usage)
         usage_values = dict(zip(usage_paths, executor.map(directory_usage, usage_paths.values()), strict=True))
+        usage_values["offline"] = offline_usage.result()
     map_usage = usage_values["map"]
     osm_usage = usage_values["osm"]
     routing_usage = usage_values["routing"]
@@ -2597,21 +2699,7 @@ def build_resource_inventory(check_upstream: bool = False) -> dict[str, Any]:
             - legacy_source_usage["files"],
         ),
     }
-    offline_kit_directories = [
-        path for path in OFFLINE_KIT_ROOT.iterdir() if path.is_dir() and not path.name.startswith(".refresh-")
-    ] if OFFLINE_KIT_ROOT.is_dir() else []
-    verified_paths = [
-        path for path in offline_kit_directories if not path.name.endswith(".failed") and offline_kit_is_verified(path)
-    ]
-    verified_offline_kits = len(verified_paths)
-    rebuild_ready_kits = 0
-    for path in verified_paths:
-        receipt = read_json_file(path / "verification.json") or {}
-        if (receipt.get("rebuildReady") is True and "rebuild-ready" in (receipt.get("capabilities") or [])
-                and (path / "docker" / "terrasys-images.tar").is_file()):
-            rebuild_ready_kits += 1
-    failed_offline_kits = sum(1 for path in offline_kit_directories if path.name.endswith(".failed"))
-    unverified_offline_kits = max(0, len(offline_kit_directories) - verified_offline_kits - failed_offline_kits)
+    offline_status, offline_summary = offline_kit_status()
     routing_core_bytes = routing_usage["bytes"]
 
     with pool.connection() as conn:
@@ -2633,25 +2721,9 @@ def build_resource_inventory(check_upstream: bool = False) -> dict[str, Any]:
     overview_manifest = read_json_file(OVERVIEW_RESOURCE_ROOT / "overview.manifest.json") or {}
     osm_carto_manifest = read_json_file(OSM_CARTO_MANIFEST_PATH) or {}
     osm_carto_database_bytes = int((osm_carto_manifest.get("storage") or {}).get("databaseBytes", 0) or 0)
-    osm_carto_source = osm_carto_manifest.get("source") if isinstance(osm_carto_manifest.get("source"), dict) else {}
-    osm_carto_source_hashes = {
-        str(item.get("id")): str(item.get("sha256") or "")
-        for item in osm_carto_source.get("inputs", [])
-        if isinstance(item, dict) and item.get("id")
-    }
-    osm_carto_region_ids = {
-        str(item) for item in osm_carto_source.get("regions", []) if item
-    }
-    osm_carto_inputs_current = (
-        osm_carto_source_hashes == installed_source_hashes
-        if osm_carto_source_hashes
-        else osm_carto_region_ids == installed_ids and bool(osm_carto_region_ids)
+    osm_carto_region_ids, osm_carto_current_region_ids, osm_carto_inputs_current = carto_scope(
+        osm_carto_manifest, installed_source_hashes
     )
-    osm_carto_current_region_ids = {
-        pack_id
-        for pack_id, source_hash in osm_carto_source_hashes.items()
-        if installed_source_hashes.get(pack_id) == source_hash
-    } if osm_carto_source_hashes else (osm_carto_region_ids & installed_ids)
     world_catalog = read_json_file(WORLD_REGION_CATALOG_PATH) or {}
     encyclopedia_state = declared_file_state(
         ENCYCLOPEDIA_RESOURCE_ROOT,
@@ -2721,7 +2793,7 @@ def build_resource_inventory(check_upstream: bool = False) -> dict[str, Any]:
             "geocoder": executor.submit(upstream_available, NOMINATIM_URL, "/status"),
             "routing": executor.submit(upstream_available, VALHALLA_URL, "/status"),
             "encyclopedia": executor.submit(upstream_available, KIWIX_URL, "/wiki/"),
-            "osm-carto": executor.submit(upstream_available, OSM_CARTO_URL, "/"),
+            "osm-carto": executor.submit(carto_online),
         }
         services_available = {name: future.result() for name, future in service_futures.items()}
     disk = shutil.disk_usage(MEDIA_ROOT)
@@ -2786,7 +2858,7 @@ def build_resource_inventory(check_upstream: bool = False) -> dict[str, Any]:
             "name": "设置与维护",
             "items": [
                 {"id": "backups", "name": "本地备份", "icon": "archive", "bytes": backup_usage["bytes"], "files": backup_usage["files"], "status": "ready", "subtitle": "数据库、媒体与校验清单"},
-                {"id": "offline-kits", "name": "完整恢复包", "icon": "hard-drive-download", "bytes": offline_kit_usage_value["bytes"], "files": offline_kit_usage_value["files"], "status": "warning" if not rebuild_ready_kits or failed_offline_kits or unverified_offline_kits else "ready", "subtitle": f"{len(offline_kit_directories)} 个恢复包 · {rebuild_ready_kits} 个可重建 · {verified_offline_kits} 个已验证 · {unverified_offline_kits} 个待验证 · {failed_offline_kits} 个失败"},
+                {"id": "offline-kits", "name": "完整恢复包", "icon": "hard-drive-download", "bytes": offline_kit_usage_value["bytes"], "files": offline_kit_usage_value["files"], "status": offline_status, "subtitle": offline_summary},
                 {"id": "web-assets", "name": "地图字体与界面资源", "icon": "languages", "bytes": web_usage["bytes"], "files": web_usage["files"], "status": "ready", "subtitle": "字形、图标、脚本与样式"},
                 {"id": "regenerable-caches", "name": "可再生缓存", "icon": "layers", "bytes": terrain_cache_usage["bytes"] + build_cache_usage["bytes"], "files": terrain_cache_usage["files"] + build_cache_usage["files"], "status": "cache", "subtitle": "地形瓦片、构建临时文件与资源盘点缓存"},
             ],
@@ -2813,7 +2885,8 @@ def build_resource_inventory(check_upstream: bool = False) -> dict[str, Any]:
             "reason": ("丰富地图详情包缺失或校验不一致，需要重新生成" if not pack.get("richDetailsReady") else "本地地图文件与清单尺寸不一致，需要重新生成") if not pack["sizeMatches"] else ("上游快照序列已变化" if pack.get("updateAvailable") else (
                 pack.get("updateError") or ("已与最近上游检查一致" if pack.get("updateStatus") == "current" else "本地序列较新或尚无法安全比较上游")
             )),
-            "action": "update" if pack.get("updateAvailable") else "rebuild" if not pack["sizeMatches"] else None,
+            "action": "rebuild" if not pack["sizeMatches"] else "update" if pack.get("updateAvailable") else None,
+            "updateError": pack.get("updateError"),
             "lastCheckedAt": pack.get("lastCheckedAt"),
             "sourceUpdatedAt": pack.get("sourceUpdatedAt"),
             "builtAt": pack.get("generatedAt"),
@@ -3125,14 +3198,20 @@ def resource_inventory(
                 "disabledPacks": sum(1 for pack in installed if not pack["enabled"]),
                 "updates": sum(1 for item in checks if item.get("updateAvailable")),
             }
-            return {**stored, "summary": summary, "updateChecks": checks, "cache": {"state": state, "cachedAt": stored.get("generatedAt")}}
-        return {**stored, "cache": {"state": state, "cachedAt": stored.get("generatedAt")}}
+            return {**stored, "summary": summary, "updateChecks": checks,
+                    "osmCartoPackIds": available_carto_packs(installed, carto_online()),
+                    "cache": {"state": state, "cachedAt": stored.get("generatedAt")}}
+        result = {**stored, "cache": {"state": state, "cachedAt": stored.get("generatedAt")}}
+        if OSM_CARTO_MANIFEST_PATH.is_file() or stored.get("osmCartoPackIds"):
+            result["osmCartoPackIds"] = available_carto_packs(installed_map_pack_states(map_catalog()), carto_online())
+        return result
 
     schedule_resource_inventory_refresh(check_upstream)
     catalog = map_catalog()
     installed = installed_map_pack_states(catalog)
     disk = shutil.disk_usage(MEDIA_ROOT)
     return {
+        "osmCartoPackIds": available_carto_packs(installed, carto_online()),
         "generatedAt": None,
         "resourceRevision": resource_inventory_revision(),
         "storage": {
@@ -3172,12 +3251,13 @@ def update_maintenance_settings(payload: MaintenanceSettingsInput) -> dict[str, 
 @app.post("/maintenance/jobs", status_code=202)
 def create_maintenance_job(payload: MaintenanceJobInput) -> dict[str, Any]:
     # Serialize inspection of the previous version, deduplication and publication.
-    with MAINTENANCE_ENQUEUE_LOCK:
+    with MAINTENANCE_ENQUEUE_LOCK, map_scope_lock():
         return enqueue_maintenance_job(payload)
 
 
 def enqueue_maintenance_job(
     payload: MaintenanceJobInput, *, retry_target: str | None = None, follow_up_origin: str | None = None,
+    committed: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     resource_id = payload.resourceId
     action = payload.action
@@ -3185,9 +3265,19 @@ def enqueue_maintenance_job(
     pack = map_pack_state_for_id(catalog, resource_id)
 
     if pack is not None:
-        if action == "build" and pack["installed"]:
+        if committed:
+            worker = maintenance_worker_state()
+            if not worker.get("online") or int(worker.get("schemaVersion") or 0) < 5:
+                raise HTTPException(status_code=409, detail="Restart the worker before resuming a committed map job")
+            expected = committed.get("publishedManifestSha256")
+            matches = not pack.get("hasLocalArtifacts") if action == "remove" else (
+                pack["installed"] and sha256_file(MAP_PACK_ROOT / f"{resource_id}.manifest.json") == expected
+            )
+            if not matches or (action == "remove" and expected != "removed"):
+                raise HTTPException(status_code=409, detail="The published map has changed since the previous job")
+        if not committed and action == "build" and pack["installed"]:
             raise HTTPException(status_code=409, detail="Map pack is already installed; use rebuild instead")
-        if action == "remove" and not pack.get("hasLocalArtifacts"):
+        if not committed and action == "remove" and not pack.get("hasLocalArtifacts"):
             raise HTTPException(status_code=409, detail="Map pack is already absent")
         if action not in {"build", "remove"} and not pack["installed"]:
             raise HTTPException(status_code=409, detail="Map pack is not installed")
@@ -3211,7 +3301,7 @@ def enqueue_maintenance_job(
                     raise HTTPException(status_code=409, detail="No complete rollback version is available")
             except FileNotFoundError as exc:
                 raise HTTPException(status_code=409, detail="Rollback version changed") from exc
-        if action == "update":
+        if action == "update" and not committed:
             dataset = next((item for item in catalog["datasets"] if str(item.get("id")) == resource_id), {})
             profile = dataset.get("sourceProfile", {}) if isinstance(dataset.get("sourceProfile"), dict) else {}
             state_url = str(profile.get("stateUrl") or "")
@@ -3231,6 +3321,8 @@ def enqueue_maintenance_job(
                 raise HTTPException(status_code=409, detail="无法安全比较上游与本地序列，请重新检查上游状态")
         if action == "remove" and payload.confirmToken != resource_id:
             raise HTTPException(status_code=409, detail="Protected removal requires the map pack id as confirmation")
+        if action == "remove" and not committed:
+            require_remaining_map(pack, installed_map_pack_states(catalog), maintenance_jobs())
         label = f"{pack.get('shortName') or pack.get('name')}地图包"
         operation = "region-pack"
         heavy = action != "remove"
@@ -3246,6 +3338,8 @@ def enqueue_maintenance_job(
         if existing.get("resourceId") != resource_id or existing.get("status") not in {"queued", "running"}:
             continue
         if existing.get("action") == action:
+            if bool(committed) != bool(existing.get("followUpOnly")):
+                raise HTTPException(status_code=409, detail="A different operation is pending for this map")
             if retry_target and existing.get("targetManifestSha256") != retry_target:
                 raise HTTPException(status_code=409, detail="A different rollback is pending")
             return existing
@@ -3278,6 +3372,10 @@ def enqueue_maintenance_job(
         job["targetManifestSha256"] = target_digest
         if follow_up_origin:
             job["followUpOriginId"] = follow_up_origin
+    elif committed:
+        job.update(followUpOnly=True, followUpOriginId=follow_up_origin, mapCommitted=True,
+                   preferenceReset=bool(committed.get("preferenceReset")),
+                   publishedManifestSha256=committed["publishedManifestSha256"])
     write_json_file(MAINTENANCE_ROOT / "jobs" / f"{job_id}.json", job)
     return job
 
@@ -3315,10 +3413,11 @@ def retry_maintenance_job(job_id: str) -> dict[str, Any]:
     target = job.get("targetManifestSha256") if action == "rollback" else None
     if action == "rollback" and not re.fullmatch(r"[a-f0-9]{64}", str(target or "")):
         raise HTTPException(status_code=409, detail="Missing rollback identity. Select a version again.")
-    with MAINTENANCE_ENQUEUE_LOCK:
+    with MAINTENANCE_ENQUEUE_LOCK, map_scope_lock():
         return enqueue_maintenance_job(MaintenanceJobInput(
             resourceId=resource_id, action=action, confirmToken=resource_id if action == "remove" else None,
-        ), retry_target=target, follow_up_origin=job.get("followUpOriginId") or job_id)
+        ), retry_target=target, follow_up_origin=job.get("followUpOriginId") or job_id,
+            committed=job if action != "rollback" and job.get("mapCommitted") else None)
 
 
 @app.post("/map-packs/{pack_id}/verify", status_code=202)
@@ -3392,23 +3491,38 @@ def create_collection(payload: CollectionInput) -> dict[str, Any]:
                 """,
                 [collection_id, payload.name, payload.color, payload.note],
             ).fetchone()
-        except Exception as exc:
-            raise HTTPException(status_code=409, detail="Collection could not be created") from exc
+        except UniqueViolation as exc:
+            raise collection_conflict(exc) from exc
+
+
+def collection_conflict(exc: UniqueViolation) -> HTTPException:
+    if exc.diag.constraint_name == "collections_pkey":
+        return HTTPException(status_code=409, detail={"code": "collection_id_taken", "message": "集合标识已存在，请刷新后重试"})
+    return HTTPException(status_code=409, detail={"code": "collection_name_taken", "message": "集合名称已存在，请换一个名称"})
 
 
 @app.put("/collections/{collection_id}")
-def update_collection(collection_id: str, payload: CollectionInput) -> dict[str, Any]:
+def update_collection(collection_id: str, payload: CollectionUpdate) -> dict[str, Any]:
+    if payload.updated_at is None or payload.updated_at.tzinfo is None:
+        raise HTTPException(status_code=428, detail="请刷新后使用集合的最新更新时间")
     with pool.connection() as conn:
-        row = conn.execute(
-            """
-            UPDATE app.collections SET name=%s, color=%s, note=%s
-            WHERE id=%s
-            RETURNING id, name, color, note, created_at, updated_at
-            """,
-            [payload.name, payload.color, payload.note, collection_id],
-        ).fetchone()
-    if not row:
-        raise HTTPException(status_code=404, detail="Collection not found")
+        try:
+            row = conn.execute(
+                """
+                UPDATE app.collections SET name=%s, color=%s, note=%s
+                WHERE id=%s AND updated_at=%s
+                RETURNING id, name, color, note, created_at, updated_at
+                """,
+                [payload.name, payload.color, payload.note, collection_id, payload.updated_at],
+            ).fetchone()
+        except UniqueViolation as exc:
+            raise collection_conflict(exc) from exc
+        if not row:
+            if not conn.execute("SELECT 1 FROM app.collections WHERE id=%s", [collection_id]).fetchone():
+                raise HTTPException(status_code=404, detail="Collection not found")
+            raise HTTPException(status_code=409, detail={
+                "code": "collection_changed", "message": "集合已被修改，请刷新后再合并修改",
+            })
     return row
 
 
@@ -3455,7 +3569,7 @@ def search(
                      activity, '', 0,
                      CASE WHEN lower(name)=lower(%s) THEN 120
                           WHEN name ILIKE %s THEN 100 ELSE 80 END::double precision,
-                     ST_X(ST_Centroid(geom)), ST_Y(ST_Centroid(geom)),
+                     ST_X(ST_StartPoint(ST_GeometryN(geom, 1))), ST_Y(ST_StartPoint(ST_GeometryN(geom, 1))),
                      jsonb_build_object('distance_m', distance_m, 'note', note)
               FROM app.tracks
               WHERE name ILIKE %s OR note ILIKE %s OR tags::text ILIKE %s
@@ -3773,9 +3887,12 @@ async def import_gpx(
         raise HTTPException(status_code=422, detail="Invalid GPX document") from exc
 
     payloads: list[TrackInput] = []
+    skipped_tracks = skipped_segments = 0
     for track_index, track in enumerate(element for element in root.iter() if local_name(element.tag) == "trk"):
         name_node = next((node for node in track if local_name(node.tag) == "name"), None)
         name = (name_node.text or "").strip() if name_node is not None else ""
+        description = next((node.text or "" for node in track if local_name(node.tag) == "desc"), "")
+        incomplete_segments = 0
         segments: list[list[list[float]]] = []
         for segment in (node for node in track.iter() if local_name(node.tag) == "trkseg"):
             points: list[list[float]] = []
@@ -3788,13 +3905,18 @@ async def import_gpx(
                     ) from exc
             if len(points) >= 2:
                 segments.append(points)
+            else:
+                incomplete_segments += 1
         if not segments:
+            skipped_tracks += 1
             continue
+        skipped_segments += incomplete_segments
         geometry = {"type": "MultiLineString", "coordinates": segments}
         try:
             payloads.append(TrackInput(
                 name=name or f"{Path(file.filename or 'track.gpx').stem} {track_index + 1}",
                 activity="other",
+                note=description,
                 tags=["gpx"],
                 geometry=geometry,
             ))
@@ -3805,7 +3927,8 @@ async def import_gpx(
 
     if not payloads:
         raise HTTPException(status_code=422, detail="No valid GPX tracks were found")
-    return await run_in_threadpool(commit_gpx, payloads, idempotency_key, hashlib.sha256(content).hexdigest())
+    result = await run_in_threadpool(commit_gpx, payloads, idempotency_key, hashlib.sha256(content).hexdigest())
+    return {**result, "skippedTracks": skipped_tracks, "skippedSegments": skipped_segments}
 
 
 def commit_gpx(payloads: list[TrackInput], key: str | None, digest: str) -> dict[str, Any]:
@@ -4012,6 +4135,34 @@ def export_geojson() -> dict[str, Any]:
     }
 
 
+def prune_expired_exports() -> None:
+    # Only our UUID-named server-side scratch archives may be removed.
+    cutoff = (datetime.now().astimezone() - timedelta(days=1)).timestamp()
+    try:
+        for path in EXPORT_ROOT.glob("TerraSys-personal-*.zip"):
+            if not re.fullmatch(r"TerraSys-personal-[a-f0-9]{32}\.zip", path.name) or path.is_symlink():
+                continue
+            try:
+                if path.is_file() and path.stat().st_mtime < cutoff:
+                    path.unlink(missing_ok=True)
+            except OSError:
+                logging.warning("Could not remove expired export %s", path.name)
+    except OSError:
+        logging.warning("Cannot inspect export directory")
+
+
+class PersonalArchiveResponse(FileResponse):
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            # Also runs when Starlette is cancelled or sending the body raises.
+            try:
+                Path(self.path).unlink(missing_ok=True)
+            except OSError:
+                logging.warning("Deferred removal of temporary personal archive")
+
+
 @app.get("/export/archive")
 def export_personal_archive() -> FileResponse:
     generated_at = datetime.now().astimezone()
@@ -4060,8 +4211,7 @@ def export_personal_archive() -> FileResponse:
                 "counts": {"features": len(places) + len(tracks), "collections": len(collections), "media": len(media)},
                 "files": manifest_entries,
             }))
-        return FileResponse(target, media_type="application/zip", filename=archive_name,
-                            background=BackgroundTask(target.unlink, missing_ok=True))
+        return PersonalArchiveResponse(target, media_type="application/zip", filename=archive_name)
     except BaseException:
         target.unlink(missing_ok=True)
         raise

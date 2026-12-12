@@ -123,8 +123,14 @@ function Register-TerraSysSharedIndexes {
   $routeMounts = @((($routingInfo -join '') | ConvertFrom-Json)[0].Mounts | Where-Object { $_.Destination -eq '/custom_files' })
   if ($routeMounts.Count -ne 1 -or -not $routeMounts[0].Source) { throw 'Valhalla routing mount is missing.' }
   $mountedRouting = $routeMounts[0].Source
-  if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT -and
-      [IO.Path]::GetFullPath($Routing) -cne [IO.Path]::GetFullPath([string]$mountedRouting)) { throw 'Unexpected Valhalla routing mount.' }
+  if (-not (Test-TerraSysDockerHostPath $Routing $mountedRouting)) { throw 'Unexpected Valhalla routing mount.' }
+  if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT -and $mountedRouting.StartsWith('/')) {
+    # A guest-side bind also needs to expose the exact verified host source.
+    $seen = docker @ContextArgs exec $Valhalla sha256sum /custom_files/terrasys-core-latest.osm.pbf
+    if ($LASTEXITCODE -ne 0 -or -not $seen -or ($seen -split '\s+')[0] -ne $digest) {
+      throw 'Valhalla routing mount exposes a different PBF.'
+    }
+  }
   docker @ContextArgs exec -u nominatim $Nominatim nominatim admin --check-database | Out-Host
   if ($LASTEXITCODE -ne 0) { throw 'Nominatim database validation failed.' }
   $points = @(Test-TerraSysRouteProbes $Valhalla $regions $ContextArgs)

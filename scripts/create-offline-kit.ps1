@@ -78,7 +78,7 @@ foreach ($relative in @(
 )) {
   Copy-PayloadFile (Join-Path $root $relative) $relative
 }
-$catalog = Get-TerraSysExpandedCatalog -Root $root
+$catalog = Get-TerraSysExpandedCatalog -Root $payload
 $includedPacks = @()
 $skippedPackCount = 0
 foreach ($dataset in @($catalog.datasets)) {
@@ -116,7 +116,7 @@ if ($advancedIncluded) {
     $valhallaInspect = docker inspect terrasys-valhalla 2>$null | ConvertFrom-Json
     if ($LASTEXITCODE -eq 0 -and @($valhallaInspect).Count -gt 0) {
       $activeMount = $valhallaInspect[0].Mounts | Where-Object { $_.Destination -eq "/custom_files" } | Select-Object -First 1
-      if ($activeMount.Source) { $activeRouting = [string]$activeMount.Source }
+      if ($activeMount.Source) { $activeRouting = Resolve-TerraSysDockerHostPath $activeMount.Source }
     }
   }
   foreach ($name in @(
@@ -138,12 +138,13 @@ if ($advancedIncluded -and $IncludeNominatimIndex) {
   $core = Get-Content -Encoding UTF8 -Raw -LiteralPath (Join-Path $payload 'raw/osm/china/terrasys-core.manifest.json') | ConvertFrom-Json
   if ($validation.status -ne 'active' -or $validation.strategy -ne 'blue-green' -or -not $validation.lastBuildMapAvailable -or
       -not $validation.sourceSha256 -or $validation.sourceSha256 -ne $core.product.sha256 -or
-      -not $validation.active.valhallaPath -or [IO.Path]::GetFullPath($validation.active.valhallaPath) -ne [IO.Path]::GetFullPath($activeRouting)) {
+      -not $validation.active.valhallaPath -or -not (Test-TerraSysDockerHostPath $validation.active.valhallaPath $activeRouting)) {
     throw 'Active shared indexes do not match the packaged source. Rebuild shared indexes before archiving.'
   }
 }
 
 $images = @(Get-TerraSysOfflineKitImages -Root $root)
+$archiveImage = Get-TerraSysToolImage -Root $root -Name postgis
 
 $nominatimIndexIncluded = $false
 $nominatimArchiveName = "nominatim-data.tar.gz"
@@ -168,7 +169,7 @@ if ($advancedIncluded -and $IncludeNominatimIndex) {
   $checkedProbes = @(Test-TerraSysRouteProbes terrasys-valhalla $regions)
   Assert-TerraSysReverseProbes terrasys-nominatim $checkedProbes
   Write-Host "Creating a consistent Nominatim volume snapshot..."
-  Export-TerraSysDatabaseVolume terrasys-nominatim $nominatimVolume $dockerDirectory $nominatimArchiveName
+  Export-TerraSysDatabaseVolume terrasys-nominatim $nominatimVolume $dockerDirectory $nominatimArchiveName -Image $archiveImage
   if ($validationDigest -ne (Get-FileHash -LiteralPath $validationPath).Hash -or
       (Test-Path -LiteralPath (Join-Path $root 'data/maintenance/shared-index-switch.json'))) {
     throw 'Shared index promotion overlapped the snapshot.'
@@ -199,7 +200,7 @@ if ($IncludeOsmCartoIndex -and (Test-Path -LiteralPath $osmCartoManifest -PathTy
   $cartoMetadata = Get-Content -Encoding UTF8 -Raw -LiteralPath (Join-Path $payload "products/osm-carto/osm-carto.manifest.json") | ConvertFrom-Json
   if ($cartoMetadata.storage.databaseVolume -and $cartoMetadata.storage.databaseVolume -ne $cartoVolume) { throw "Active Carto volume does not match its manifest." }
   Write-Host "Creating a consistent OSM Carto database snapshot..."
-  Export-TerraSysDatabaseVolume terrasys-osm-carto $cartoVolume $dockerDirectory $osmCartoArchiveName
+  Export-TerraSysDatabaseVolume terrasys-osm-carto $cartoVolume $dockerDirectory $osmCartoArchiveName -Image $archiveImage
   $afterCarto = (docker inspect terrasys-osm-carto | ConvertFrom-Json)[0]
   Assert-NativeSuccess 'Checking Carto snapshot identity'
   $afterMount = @($afterCarto.Mounts | Where-Object { $_.Destination.TrimEnd('/') -eq '/data/database' })
@@ -213,9 +214,11 @@ if ($IncludeOsmCartoIndex -and (Test-Path -LiteralPath $osmCartoManifest -PathTy
 $imageIds = $null
 if (-not $SkipDockerImages) {
   if (-not (Get-Command docker -ErrorAction SilentlyContinue)) { throw "Docker is required to export offline images." }
-  $imageIds = Get-TerraSysOfflineImageIds -Images $images
+  $imageIds = Get-TerraSysOfflineImageIds -Root $root -Images $images
   Write-Host "Exporting Docker runtime, build, and verification images..."
-  docker save --output (Join-Path $dockerDirectory "terrasys-images.tar") $images
+  # Save precisely the inspected versions, even when Docker lost the original repository digests.
+  $saveIds = @($imageIds.Values | Select-Object -Unique)
+  docker save --output (Join-Path $dockerDirectory "terrasys-images.tar") @saveIds
   Assert-NativeSuccess "Exporting Docker images"
 }
 

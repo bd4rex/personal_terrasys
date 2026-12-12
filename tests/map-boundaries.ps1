@@ -44,9 +44,10 @@ try {
   $workerPath = Join-Path $maintenanceRoot 'worker.json'
   $stopPath = Join-Path $maintenanceRoot 'stop.request'
   $inventoryRevisionPath = Join-Path $maintenanceRoot 'revision.json'
+  $mapPackStatePath = Join-Path $maintenanceRoot 'map-pack-state.json'
   $utf8 = [Text.UTF8Encoding]::new($false)
   New-Item -ItemType Directory -Path $products,$scripts,$jobsRoot,$logsRoot,(Join-Path $root 'raw') -Force | Out-Null
-  foreach ($name in @('region-pack.ps1','carto-switch.ps1','build-osm-carto.ps1','build-osm-carto-source.ps1','recovery-checks.ps1','map-version-utils.ps1','index-probes.ps1')) {
+  foreach ($name in @('region-pack.ps1','carto-switch.ps1','build-osm-carto.ps1','build-osm-carto-source.ps1','recovery-checks.ps1','map-version-utils.ps1','index-probes.ps1','index-candidate.ps1')) {
     Copy-Item -LiteralPath (Join-Path $repo "scripts/$name") -Destination $scripts
   }
   Write-MapFixture 'scripts/catalog-utils.ps1' 'function Get-TerraSysExpandedCatalog { param($Root) return @{datasets=@(@{id="demo";bounds=@(118,32,119,33)})} }'
@@ -103,8 +104,8 @@ try {
     foreach ($property in $invocation.parameters.PSObject.Properties) { $values[$property.Name] = $property.Value }
     & $invocation.script @values | Out-Null
     if ($jobId -ne 'lost') { Write-JsonFile $invocation.resultFile @{exitCode=0;succeeded=$true} }
-    if ($jobId -eq 'late') { [IO.File]::WriteAllText((Join-Path $jobsRoot 'late.cancel'), '') }
-    $child = [pscustomobject]@{Id=1;HasExited=($jobId -ne 'late')}
+    if ($jobId -like 'late*') { [IO.File]::WriteAllText((Join-Path $jobsRoot "$jobId.cancel"), '') }
+    $child = [pscustomobject]@{Id=1;HasExited=($jobId -notlike 'late*')}
     $child | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value { $this.HasExited = $true; return $true }
     $child | Add-Member -MemberType ScriptMethod -Name Refresh -Value {}
     return $child
@@ -137,6 +138,57 @@ try {
   Assert-MapBoundary ($retried.status -eq 'succeeded' -and (Get-FileHash -LiteralPath $active).Hash -eq $target) 'Retry did not preserve target'
   Assert-MapBoundary (@(Get-ActiveJobs 'shared-capabilities').Count -eq 1) 'Retry did not schedule missing work'
 
+  # Preserve the last installed enabled region even for direct CLI removal.
+  $catalog = @{datasets=@(@{id='demo'},@{id='other'})}
+  $failure = ''
+  try { Assert-TerraSysRemovalScope $root $catalog 'demo' } catch { $failure = $_.Exception.Message }
+  Assert-MapBoundary ($failure -match 'remain enabled') 'Removal of the last map was allowed'
+  Write-MapFixture 'scripts/catalog-utils.ps1' 'function Get-TerraSysExpandedCatalog { param($Root) return @{datasets=@(@{id="demo";bounds=@(118,32,119,33)},@{id="other";bounds=@(110,31,111,32)})} }'
+  Write-MapFixture 'products/tiles/pmtiles/other.pmtiles'
+  Write-MapFixture 'products/tiles/pmtiles/other.manifest.json' '{}'
+  Write-TerraSysMapJournal $mapPackStatePath @{disabledPackIds=@('other')}
+  $failure = ''
+  try { Assert-TerraSysRemovalScope $root $catalog 'demo' } catch { $failure = $_.Exception.Message }
+  Assert-MapBoundary ($failure -match 'remain enabled') 'Disabled sibling counted as enabled'
+  foreach ($path in Get-ChildItem -LiteralPath $jobsRoot -Filter '*.json') {
+    $item = Read-JsonFile $path.FullName
+    if ($item.trigger) { $item.status='succeeded'; Write-JsonFile $path.FullName $item }
+  }
+  $removeJob = Join-Path $jobsRoot 'late-remove.json'
+  Write-JsonFile $removeJob @{id='late-remove';operation='region-pack';resourceId='other';action='remove';status='queued';maxAttempts=2}
+  Invoke-MaintenanceJob (Get-Item -LiteralPath $removeJob) (Read-JsonFile $removeJob)
+  $removed = Read-JsonFile $removeJob
+  Assert-MapBoundary ($removed.status -eq 'succeeded' -and $removed.mapCommitted -and $removed.exitCode -eq 0 -and
+    -not (Test-Path -LiteralPath (Join-Path $products 'other.pmtiles'))) 'Late cancellation masked a successful removal'
+  $children = @(Get-ChildItem -LiteralPath $jobsRoot -Filter '*.json' | ForEach-Object { Read-JsonFile $_.FullName } | Where-Object { $_.followUpOriginId -eq 'late-remove' })
+  Assert-MapBoundary ($children.Count -eq 5 -and -not (Read-JsonFile $mapPackStatePath).disabledPackIds.Count) 'Missing post-removal sync'
+  # A lost wrapper result after committed activation can only requeue derivatives.
+  $null = New-Version demo.staged Z
+  $lock = Enter-TerraSysMapLock $products demo
+  try {
+    Invoke-TerraSysMapActivation $products demo (Join-Path $products 'demo.staged.pmtiles') (Join-Path $products 'demo.staged.manifest.json') -MaintenanceJobId 'committed'
+  }
+  finally { $lock.Dispose() }
+  $installedHash = (Get-FileHash -LiteralPath $active).Hash
+  Assert-MapBoundary ((Read-JsonFile (Join-Path $logsRoot 'committed.region.json')).manifestSha256 -eq $installedHash) 'Wrong publication receipt'
+  $stateFile = Join-Path $jobsRoot 'committed.json'
+  Write-JsonFile $stateFile @{id='committed';operation='region-pack';resourceId='demo';action='build';status='running';maxAttempts=1}
+  & {
+    function Add-RegionFollowUpJobs { param($PackId,$OriginId) throw 'Injected follow-up failure' }
+    Restore-InterruptedJobs
+  }
+  $interrupted = Read-JsonFile $stateFile
+  Assert-MapBoundary ($interrupted.status -eq 'failed' -and $interrupted.mapCommitted -and
+    $interrupted.publishedManifestSha256 -eq $installedHash -and (Test-Path -LiteralPath (Join-Path $logsRoot 'committed.region.json'))) 'Lost publication after recovery failure'
+  $retryPath = Join-Path $jobsRoot 'followup.json'
+  Write-JsonFile $retryPath @{id='followup';operation='region-pack';resourceId='demo';action='build';status='queued';maxAttempts=1;followUpOnly=$true;followUpOriginId='committed';publishedManifestSha256=$installedHash}
+  & {
+    function Start-Process { throw 'Replayed a committed build.' }
+    Invoke-MaintenanceJob (Get-Item -LiteralPath $retryPath) (Read-JsonFile $retryPath)
+  }
+  Assert-MapBoundary ((Read-JsonFile $retryPath).status -eq 'succeeded') 'Could not resume derivatives without replaying the build'
+  Assert-MapBoundary (-not (Test-Path -LiteralPath (Join-Path $logsRoot 'committed.region.json'))) 'Retained an obsolete publication receipt'
+
   # Carto can start API readers too. Guard it even on a no-op rebuild.
   $cartoScript = Join-Path $scripts 'build-osm-carto.ps1'
   Write-MapFixture 'data/restore-recovery/active.json' '{}'
@@ -167,6 +219,9 @@ try {
       'volume' { if ($args[1] -eq 'ls') { return 'old-volume' }; return }
       'compose' {
         if ($args -notcontains (Join-Path $root 'services/docker-compose.override.yml')) { throw 'Missing recovery override' }
+        if ($mode -eq 'scope-at-commit' -and $args -contains 'api' -and $args -notcontains '--wait') {
+          Write-TerraSysMapJournal $mapPackStatePath @{disabledPackIds=@('demo')}
+        }
         if ($mode -eq 'fail-api' -and $args -contains 'api' -and $args -notcontains '--wait') { $global:LASTEXITCODE = 1 }
         return
       }
@@ -179,6 +234,7 @@ try {
         if ($args -contains 'time-filter') { Write-MapFixture 'raw/osm/carto/installed-regions.staged.osm.pbf' 'candidate-source' }
         if ($args[-1] -like 'du -sb*') { return '12000' }
         if ($args -contains '-d') {
+          if ($mode -eq 'scope-at-promotion') { Write-TerraSysMapJournal $mapPackStatePath @{disabledPackIds=@('demo')} }
           $staged = Get-ChildItem -Force -Directory -LiteralPath (Join-Path $root 'data') -Filter '.osm-carto-*.staged' | Select-Object -First 1
           [IO.File]::WriteAllText((Join-Path $staged.FullName 'new.tile'), 'new')
         }
@@ -188,6 +244,15 @@ try {
       'rm' { return }
       default { throw "Unexpected Docker call $args" }
     }
+  }
+  foreach ($mode in @('scope-at-promotion','scope-at-commit')) {
+    $errorText=''
+    try { & $cartoScript -ForceImport | Out-Null } catch { $errorText=$_.Exception.Message }
+    Assert-MapBoundary ($errorText -match 'disabled or missing maps') "Stale Carto candidate not rejected: $errorText"
+    Assert-MapBoundary ((Test-Path -LiteralPath (Join-Path $root 'data/osm-carto-tiles/old.tile')) -and
+      (Get-Content -LiteralPath (Join-Path $root 'services/.env')) -contains 'OSM_CARTO_VOLUME_NAME=old-volume') 'Stale Carto service became active'
+    Write-TerraSysMapJournal $mapPackStatePath @{disabledPackIds=@()}
+    $calls.Clear()
   }
   $mode = 'fail-api'
   $errorText = ''

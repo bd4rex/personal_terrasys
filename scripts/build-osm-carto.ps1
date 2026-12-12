@@ -7,6 +7,7 @@ $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 . (Join-Path $PSScriptRoot "catalog-utils.ps1")
 . (Join-Path $PSScriptRoot 'index-probes.ps1')
+. (Join-Path $PSScriptRoot 'index-candidate.ps1')
 . (Join-Path $PSScriptRoot 'recovery-checks.ps1')
 . (Join-Path $PSScriptRoot 'carto-switch.ps1')
 Assert-TerraSysRestoreComplete $root
@@ -78,6 +79,11 @@ function Resolve-OsmCartoImage {
     throw "OSM_CARTO_IMAGE must be pinned to the approved digest $imageDigest."
   }
 
+  if (Test-Path -LiteralPath (Join-Path $root 'data/restore-recovery/image-ids.json') -PathType Leaf) {
+    . (Join-Path $PSScriptRoot 'offline-kit-support.ps1')
+    $local = Resolve-TerraSysLocalImage $root $canonicalImage
+    if ($local -ne $canonicalImage) { return $local }
+  }
   $candidates = @($configured, $canonicalImage) + $fallbackImages |
     Where-Object { $_ } |
     Select-Object -Unique
@@ -263,7 +269,10 @@ if (-not $activeVolume) {
 $currentExternalSignature = if ($current -and $current.externalData -and $current.externalData.inputs) {
   (@($current.externalData.inputs) | ForEach-Object { "$($_.file):$($_.sha256)" }) -join ':'
 } else { "" }
-$sourceChanged = -not $current -or [string]$current.source.sha256 -ne $sourceHash -or $currentExternalSignature -ne $externalSignature
+$activeInputs = @($current.source.inputs | Where-Object { $_ } | ForEach-Object { "$($_.id):$($_.sha256)" })
+$sourceChanged = -not $current -or [string]$current.source.sha256 -ne $sourceHash -or
+  $currentExternalSignature -ne $externalSignature -or ($activeInputs -join ':') -ne $sourceState.inputSignature -or
+  (@($current.source.regions) -join ',') -ne (@($sourceState.scope) -join ',')
 $lease = Enter-TerraSysServiceStart $root
 try { $image = Resolve-OsmCartoImage }
 finally { $lease.Dispose() }
@@ -278,7 +287,10 @@ $needsImport = $ForceImport -or -not $activeReady -or $sourceChanged
 if (-not $needsImport) {
   Write-Host "OSM Carto already matches $(@($sourceState.scope).Count) enabled installed regions."
   $lease = Enter-TerraSysServiceStart $root
-  try { Invoke-Compose @("up", "-d", "osm-carto", "api", "web") "Starting the current OSM Carto service" }
+  try {
+    Assert-TerraSysIndexInputs $root $sourceState
+    Invoke-Compose @("up", "-d", "osm-carto", "api", "web") "Starting the current OSM Carto service"
+  }
   finally { $lease.Dispose() }
   Remove-TerraSysCartoCache $root $candidateCache
   exit 0
@@ -378,6 +390,7 @@ try {
   Write-Host "OSM_CARTO_STAGE 4/4 ACTIVATE"
   $lease = Enter-TerraSysServiceStart $root
   try {
+    Assert-TerraSysIndexInputs $root $sourceState
     # Render into a separate directory on the same filesystem. Neither
     # directory is partially copied over the other during publication.
     if ($current) { Copy-Item -LiteralPath $manifestPath -Destination $switchPaths.Saved -Force }
@@ -396,20 +409,25 @@ try {
     Wait-Healthy "terrasys-api" 10
     Wait-Healthy "terrasys-web" 5
     # Atomic state publication is the commit point for every recovery path.
-    Write-TerraSysMapJournal $statePath ([ordered]@{
-      schemaVersion = 1
-      strategy = "blue-green"
-      status = "active"
-      switchId = $switchId
-      jobId = $MaintenanceJobId
-      activatedAt = [DateTimeOffset]::Now.ToString("o")
-      activeVolume = $candidateVolume
-      previousVolume = $activeVolume
-      previousSource = $current.source.file
-      source = [string]$sourceState.product.file
-      regions = @($sourceState.scope)
-    })
-    $switched = $true
+    $scopeLease = Enter-TerraSysMapScope $root
+    try {
+      Assert-TerraSysIndexInputs $root $sourceState
+      Write-TerraSysMapJournal $statePath ([ordered]@{
+        schemaVersion = 1
+        strategy = "blue-green"
+        status = "active"
+        switchId = $switchId
+        jobId = $MaintenanceJobId
+        activatedAt = [DateTimeOffset]::Now.ToString("o")
+        activeVolume = $candidateVolume
+        previousVolume = $activeVolume
+        previousSource = $current.source.file
+        source = [string]$sourceState.product.file
+        regions = @($sourceState.scope)
+      })
+      $switched = $true
+    }
+    finally { $scopeLease.Dispose() }
   }
   finally {
     try { Repair-TerraSysCartoSwitch -Root $root -ReconcileServices }

@@ -18,7 +18,7 @@ function Find-RecoveryKit([string]$Directory, [switch]$DataOnly) {
     if ($candidate.Name.StartsWith('.') -or $candidate.Name.EndsWith('.failed')) { continue }
     try {
       $receipt = Get-Content -Raw -LiteralPath (Join-Path $candidate.FullName 'verification.json') | ConvertFrom-Json
-      if ($receipt.schemaVersion -ne 2 -or $receipt.status -ne 'verified' -or -not $receipt.projectComplete) { continue }
+      if ($receipt.schemaVersion -ne 3 -or $receipt.status -ne 'verified' -or -not $receipt.projectComplete) { continue }
       if (-not $DataOnly -and (-not $receipt.rebuildReady -or $receipt.capabilities -notcontains 'rebuild-ready')) { continue }
       $manifest = Join-Path $candidate.FullName 'manifest.json'
       if ($receipt.manifestSha256 -ne (Get-FileHash -LiteralPath $manifest -Algorithm SHA256).Hash) { continue }
@@ -38,19 +38,6 @@ function Assert-RecoveryCounts([string]$BackupPath, [object]$Counts) {
       throw "Restored $key count differs from the backup snapshot."
     }
   }
-}
-
-function Assert-RecoveryPacks([object[]]$Expected, [object[]]$Actual) {
-  $ids = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-  foreach ($pack in $Expected) {
-    if (-not $pack.id -or -not $ids.Add([string]$pack.id)) { throw 'Invalid region pack list in the kit.' }
-  }
-  foreach ($pack in $Actual) {
-    if (-not $pack.sizeMatches -or -not $ids.Remove([string]$pack.id)) {
-      throw "Restored region pack is incomplete or unexpected: $($pack.id)"
-    }
-  }
-  if ($ids.Count) { throw "Missing archived region pack(s): $($ids -join ', ')" }
 }
 
 function Get-DrillTileUrl([object]$Point) {
@@ -117,6 +104,7 @@ $report = [ordered]@{
   archiveLoaded = $false
   imageIds = $null
   runningImagesVerified = $false
+  buildToolsVerified = $false
   startedAt = (Get-Date).ToUniversalTime().ToString("o")
   kit = $kit
   kitId = $kitInfo.id
@@ -174,6 +162,12 @@ try {
   if (-not $DataOnly) {
     $report.archiveLoaded = $true
     $report.imageIds = $images
+    # Runtime containers do not exercise these two build dependencies.
+    docker @contextArgs run --rm --pull=never --network none $images.osmium --version | Out-Null
+    Assert-NativeSuccess 'Starting the archived Osmium tool'
+    docker @contextArgs run --rm --pull=never --network none --entrypoint java $images.planetiler -version *> $null
+    Assert-NativeSuccess 'Starting the archived Planetiler Java runtime'
+    $report.buildToolsVerified = $true
   }
   New-Item -ItemType Directory -Force -Path $media, $exports, $terrain, $maintenance | Out-Null
   $preferences = Join-Path $payload 'data/maintenance/map-pack-state.json'
@@ -434,7 +428,8 @@ try {
       }
     }
     $searchQuery = $geocode.query
-    $grid = Get-TerraSysElevationProbe -Root $elevationRoot
+    $grid = $verification.ElevationProbe
+    if (-not $grid) { throw 'No usable elevation sample in the archived grids.' }
     $elevation = Get-ApiJson $api "http://127.0.0.1:8000/elevation?longitude=$($grid.lon)&latitude=$($grid.lat)" "Checking restored elevation"
     if ($null -eq $elevation.elevation_m) { throw 'Recovered elevation sample is missing.' }
     $routeJson = @{

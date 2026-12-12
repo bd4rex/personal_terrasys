@@ -11,7 +11,7 @@
     <link rel="icon" type="image/png" sizes="16x16" href="/assets/brand/terrasys-favicon-16.png?v=1" />
     <link rel="apple-touch-icon" href="/assets/brand/terrasys-app-icon.png" />
     <link rel="stylesheet" href="/vendor/maplibre/maplibre-gl.css" />
-    <link rel="stylesheet" href="/src/app.css?v=20261212-2" />
+    <link rel="stylesheet" href="/src/app.css?v=20261212-3" />
   </head>
   <body class="panel-collapsed">
     <div id="map" aria-label="个人离线地图"></div>
@@ -466,13 +466,14 @@
           </label>
           <label class="field"><span>省份 / 地区</span><input id="placeProvince" maxlength="100" /></label>
         </div>
-        <label class="field"><span>标签</span><input id="placeTags" placeholder="历史, 徒步, 摄影" /></label>
+        <label class="field"><span>标签</span><input id="placeTags" placeholder="历史, 徒步, 摄影" title="标签用逗号分隔。单个标签内有逗号时，用英文双引号括起。" /></label>
         <fieldset class="collection-choice-field">
           <legend>集合</legend>
           <div id="placeCollectionChoices" class="collection-choices"></div>
         </fieldset>
         <label class="field"><span>评分</span><input id="placeRating" type="number" min="0" max="5" value="0" /></label>
         <label class="field"><span>备注</span><textarea id="placeNote" rows="4" maxlength="10000"></textarea></label>
+        <p class="editor-feedback" id="placeFeedback" role="status" hidden></p>
         <footer>
           <button class="command-button" type="button" data-dialog-close>取消</button>
           <button class="command-button primary" type="submit"><i data-lucide="save"></i><span>保存</span></button>
@@ -498,6 +499,8 @@
           <label class="field"><span>颜色</span><input id="collectionColor" type="color" value="#267352" /></label>
         </div>
         <label class="field"><span>说明</span><input id="collectionNote" maxlength="2000" /></label>
+        <p class="editor-feedback" id="collectionFeedback" role="status" hidden></p>
+        <button class="command-button" id="collectionMerge" type="button" hidden>核对最新版本</button>
         <footer>
           <button class="command-button" type="button" data-collection-new><i data-lucide="plus"></i><span>新建</span></button>
           <button class="command-button primary" type="submit"><i data-lucide="save"></i><span>保存集合</span></button>
@@ -523,8 +526,9 @@
           </label>
           <label class="field"><span>颜色</span><input id="trackColor" type="color" value="#c94532" /></label>
         </div>
-        <label class="field"><span>标签</span><input id="trackTags" placeholder="徒步, 旅行, 记录" /></label>
+        <label class="field"><span>标签</span><input id="trackTags" placeholder="徒步, 旅行, 记录" title="标签用逗号分隔。单个标签内有逗号时，用英文双引号括起。" /></label>
         <label class="field"><span>备注</span><textarea id="trackNote" rows="5" maxlength="10000"></textarea></label>
+        <p class="editor-feedback" id="trackFeedback" role="status" hidden></p>
         <footer>
           <button class="command-button" type="button" data-track-close>取消</button>
           <button class="command-button primary" type="submit"><i data-lucide="save"></i><span>保存轨迹</span></button>
@@ -540,6 +544,6 @@
     <script src="/vendor/maplibre-contour/index.min.js"></script>
     <script src="/vendor/lucide/lucide.min.js"></script>
   <script src="/src/map-style.js?v=20260803-1"></script>
-    <script type="module" src="/src/app.js?v=20261212-2"></script>
+    <script type="module" src="/src/app.js?v=20261212-3"></script>
   </body>
 </html>

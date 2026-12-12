@@ -127,6 +127,18 @@ async function loadInventory() {
   }
 }
 
+function updateState(pack) {
+  if (!pack.installed) return { label: "未安装", tone: "disabled" };
+  if (pack.updateError) return { label: "检查失败", tone: "error", unknown: true };
+  if (pack.updateStatus === "unknown") {
+    return { label: pack.lastCheckedAt ? "版本未确认" : "未检查", tone: "disabled", unknown: true };
+  }
+  if (pack.updateAvailable) return { label: "有新版本", tone: "update", available: true };
+  if (pack.updateStatus === "local-newer") return { label: "本地较新", tone: "" };
+  if (pack.updateStatus === "current") return { label: "已是最新", tone: "" };
+  return { label: "未检查", tone: "disabled", unknown: true };
+}
+
 function publishInventory(inventory, packs) {
   const installedIds = new Set(packs.filter((pack) => pack.installed).map((pack) => pack.id));
   for (const packId of state.selected) {
@@ -164,7 +176,12 @@ async function watchInventoryRefresh(previousGeneratedAt, upstreamRequest = null
         publishInventory(inventory, packs);
         state.upstreamRequest = null;
         render();
-        showNotice(pending ? "上游版本检查完成" : "本地资源状态已刷新");
+        const unresolved = pending ? packs.filter((pack) => updateState(pack).unknown) : [];
+        if (unresolved.length) {
+          const failed = unresolved.filter((pack) => pack.updateError).length;
+          const detail = failed ? `，其中 ${failed} 项检查失败` : "";
+          showNotice(`上游版本检查完成，${unresolved.length} 项版本未确认${detail}`, true);
+        } else showNotice(pending ? "上游版本检查完成" : "本地资源状态已刷新");
         return;
       } catch {}
     }
@@ -274,13 +291,6 @@ function renderNavigation() {
   $$(".view").forEach((view) => view.classList.toggle("active", view.id === `${state.view}View`));
 }
 
-function updateState(pack) {
-  if (!pack.installed) return { label: "未安装", tone: "disabled" };
-  if (pack.updateAvailable) return { label: "有新版本", tone: "update" };
-  if (!pack.sourceSequence) return { label: "版本未知", tone: "error" };
-  return { label: "已是最新", tone: "" };
-}
-
 function taskForPack(packId) {
   return (state.maintenance?.jobs || []).find((job) =>
     job.resourceId === packId && ["queued", "running"].includes(job.status)
@@ -341,8 +351,8 @@ function renderVersions() {
       </div></td>
       <td><div class="version-cell">
         <span class="state-label ${status.tone}">${escapeHtml(job ? (job.status === "running" ? "执行中" : "等待中") : status.label)}</span>
-        <small class="mono">${escapeHtml(pack.upstreamSourceSequence || pack.currentSourceSequence || "--")}</small>
-        <small>${escapeHtml(formatDate(pack.upstreamSourceUpdatedAt || pack.currentSourceUpdatedAt))}</small>
+        <small class="mono">${status.unknown && pack.upstreamSourceSequence ? "缓存序列 " : ""}${escapeHtml(pack.upstreamSourceSequence || "--")}</small>
+        <small>${escapeHtml(formatDate(pack.upstreamSourceUpdatedAt))}</small>
       </div></td>
       <td><div class="rollback-cell">
         ${pack.rollbackReady
@@ -351,7 +361,7 @@ function renderVersions() {
       </div></td>
       <td><strong>${escapeHtml(formatBytes(pack.bytes))}</strong></td>
       <td><div class="row-actions">
-        ${pack.updateAvailable && !job ? `<button class="primary" type="button" data-pack-action="update" data-pack-id="${escapeHtml(pack.id)}"><i data-lucide="refresh-cw"></i><span>更新</span></button>` : ""}
+        ${status.available && !job ? `<button class="primary" type="button" data-pack-action="update" data-pack-id="${escapeHtml(pack.id)}"><i data-lucide="refresh-cw"></i><span>更新</span></button>` : ""}
         <button type="button" data-pack-menu="${escapeHtml(pack.id)}" title="更多操作" aria-label="${escapeHtml(packName(pack))}更多操作"><i data-lucide="more-vertical"></i></button>
         ${menuOpen ? `<div class="menu">
           <button type="button" data-pack-action="info" data-pack-id="${escapeHtml(pack.id)}"><i data-lucide="history"></i><span>版本详情</span></button>
@@ -690,17 +700,19 @@ function renderTasks() {
   $("#updateCount").textContent = `${checks.filter((item) => item.updateAvailable).length} 项可处理`;
   $("#updateRows").innerHTML = orderedChecks.length ? orderedChecks.map((item) => {
     const running = active.find((job) => job.resourceId === item.id);
+    const unconfirmed = item.statusKind === "unknown" || item.updateError;
     return `<div class="task-row">
       <span class="task-copy"><strong>${escapeHtml(item.name)}</strong><span>${escapeHtml(item.reason || "")}</span></span>
       <span class="version-cell">
         <span>源数据 ${escapeHtml(formatDate(item.sourceUpdatedAt || item.installedVersion))}</span>
         <small>本地构建 ${escapeHtml(formatDate(item.builtAt))}</small>
-        <small>上游版本 ${escapeHtml(formatDate(item.availableVersion))}</small>
+        <small>${unconfirmed ? "上游版本未确认" : "上游版本 " + escapeHtml(formatDate(item.availableVersion))}</small>
         <small>上次检查 ${escapeHtml(formatDate(item.lastCheckedAt))} · 下次 ${escapeHtml(formatDate(item.nextCheckAt))}</small>
       </span>
       ${running ? '<span class="state-label update">处理中</span>' : item.updateAvailable
         ? `<button class="command-button" type="button" data-resource-update="${escapeHtml(item.id)}" data-resource-action="${escapeHtml(item.action || "update")}"><i data-lucide="${item.action === "rebuild" ? "hammer" : "refresh-cw"}"></i><span>${item.action === "rebuild" ? "重建" : "处理"}</span></button>`
-        : '<span class="state-label">最新</span>'}
+        : unconfirmed ? `<span class="state-label ${item.updateError ? "error" : "disabled"}">${item.updateError ? "检查失败" : "未确认"}</span>`
+          : item.statusKind === "local-newer" ? '<span class="state-label">本地较新</span>' : '<span class="state-label">最新</span>'}
     </div>`;
   }).join("") : '<div class="empty">没有版本检查记录</div>';
   $("#historyTasks").innerHTML = history.length ? history.map((job) => taskRow(job, false)).join("") : '<div class="empty">尚无任务历史</div>';
@@ -715,8 +727,9 @@ function render() {
   renderTasks();
   icons();
   if (state.focusPackId) {
+    const id = CSS.escape(state.focusPackId);
+    const selector = state.view === "catalog" ? `[data-catalog-pack="${id}"]` : `[data-pack-row="${id}"]`;
     requestAnimationFrame(() => {
-      const selector = state.view === "catalog" ? `[data-catalog-pack="${CSS.escape(state.focusPackId)}"]` : `[data-pack-row="${CSS.escape(state.focusPackId)}"]`;
       document.querySelector(selector)?.scrollIntoView({ block: "center" });
     });
     state.focusPackId = null;
@@ -741,7 +754,18 @@ async function createJob(packId, action) {
   }
 }
 
-async function createBulkJobs(packIds, action) {
+function selectedUpdatePlan() {
+  const targets = [], selected = state.packs.filter((pack) => pack.installed && state.selected.has(pack.id));
+  let unknown = 0;
+  for (const pack of selected) {
+    const status = updateState(pack);
+    if (status.unknown) unknown += 1;
+    else if (status.available) targets.push(pack.id);
+  }
+  return { targets, unknown, current: selected.length - targets.length - unknown };
+}
+
+async function createBulkJobs(packIds, action, plan = null) {
   if (state.submittingBatch) return;
   state.submittingBatch = true;
   const failed = [];
@@ -763,7 +787,9 @@ async function createBulkJobs(packIds, action) {
     const accepted = packIds.length - failed.length;
     if (accepted) highlightActivityRail();
     const summary = `${accepted} 项任务已加入队列`;
-    showNotice(failed.length ? `${summary}，${failed.length} 项未确认受理。请检查 ${failed.slice(0, 3).join("、")}` : summary, failed.length > 0);
+    const skipped = plan?.unknown ? `，${plan.current} 项无需更新，${plan.unknown} 项版本未确认，已跳过` : "";
+    const rejected = failed.length ? `，${failed.length} 项未确认受理。请检查 ${failed.slice(0, 3).join("、")}` : "";
+    showNotice(summary + skipped + rejected, failed.length > 0 || !!plan?.unknown);
   } finally {
     state.submittingBatch = false;
   }
@@ -935,16 +961,15 @@ function wireEvents() {
     if (locatePack) { location.href = `/?coverage=${encodeURIComponent(locatePack.dataset.locatePack)}`; return; }
     const bulk = event.target.closest("[data-bulk-action]");
     if (bulk) {
-      const packIds = [...state.selected].filter((packId) => {
-        const pack = state.packs.find((item) => item.id === packId);
-        return pack && (bulk.dataset.bulkAction !== "update" || pack.updateAvailable);
-      });
+      const plan = bulk.dataset.bulkAction === "update" ? selectedUpdatePlan() : null;
+      const packIds = plan ? plan.targets : [...state.selected];
       if (!packIds.length) {
-        showNotice("所选地图包均已是最新版本");
+        if (plan?.unknown) showNotice(`${plan.current} 项无需更新，${plan.unknown} 项版本未确认，请重新检查上游`, true);
+        else showNotice(plan?.current ? "所选地图包均无需更新" : "请选择已安装的地图包");
         return;
       }
       if (bulk.dataset.bulkAction === "remove" && !confirm(`移除所选 ${packIds.length} 个地图包的当前与回退文件？源数据会保留。`)) return;
-      await createBulkJobs(packIds, bulk.dataset.bulkAction);
+      await createBulkJobs(packIds, bulk.dataset.bulkAction, plan);
       return;
     }
     if (!event.target.closest(".menu")) {

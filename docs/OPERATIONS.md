@@ -2,6 +2,15 @@
 
 > English | [简体中文](OPERATIONS.zh-CN.md) · Snapshot `2026-08-03T23:12:23+08:00`
 
+## Upgrade notes
+
+Back up personal data first. Use the normal startup procedure to rebuild the API image, apply migration `010_collection_revision` and restart the maintenance worker. Reload the browser to use the matching web client.
+
+- Send the exact `updated_at` value from the last read with each collection update. A missing timestamp returns 428. Stale writes and duplicate names return 409. The editor keeps the draft and lets you compare changes with the latest version.
+- Track directions use the first point. Nearby tracks use the shortest distance to a segment. GPX imports keep track descriptions and report skipped tracks and segments with too few points.
+- Keep one complete region enabled before disabling or deleting others. Regions without a matching Carto input digest use vector tiles until the next rebuild. After an upstream failure the displayed version remains unconfirmed until a successful check.
+- Interrupted downloads release temporary personal archives. Startup removes service-generated ZIP files older than a day only when the filename matches the 32-digit hexadecimal export identifier pattern.
+
 ## Start, stop, and inspect
 
 ```powershell
@@ -166,7 +175,7 @@ To add a province, open it under Available and choose **Build**. Mainland builds
 
 ### Map rollback and upgrades
 
-Restart the maintenance worker and rebuild the API image together after this upgrade. The worker reports schema version 4. Older workers cannot accept rollback tasks. Each queued rollback pins the previous manifest digest and checks the source PBF before switching. If a legacy PBF is missing, recover the matching file from backup or rebuild the pack. The worker schedules terrain, weather, nautical, Carto and shared-index updates after a rollback.
+Restart the maintenance worker and rebuild the API image together after this upgrade. The worker reports schema version 5. Rollback requires version 4 or later. Version 5 can also retry the follow-up work for committed builds, updates and removals. Each queued rollback pins the previous manifest digest and checks the source PBF before switching. If a legacy PBF is missing, recover the matching file from backup or rebuild the pack. The worker schedules terrain, weather, nautical, Carto and shared-index updates after a rollback.
 
 Regional manifests now reference sources in `raw/osm/map-versions/<pack>/<sha256>.osm.pbf`. Keep those files with their maps. Existing source paths used by an installed version are migrated before the next replacement. A source archive can use additional disk space when hard links are unavailable.
 
@@ -204,7 +213,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File D:\TerraSys\scripts\prun
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File D:\TerraSys\scripts\prune-shared-index-versions.ps1 -KeepPrevious 0 -ConfirmPrune
 ```
 
-The pruning script refuses to remove the Nominatim volume or Valhalla directory currently mounted by a container.
+Before pruning, the script checks the recorded version, host configuration, active container mounts and source digest. If they disagree, keep both versions and check Docker Desktop path mapping and service configuration.
 
 The resource task page reports five phases: source snapshot, route candidate, search candidate, validation, and activation. A heavy shared-index task is never automatically retried after failure or a worker restart. Review its log and start a new task explicitly.
 

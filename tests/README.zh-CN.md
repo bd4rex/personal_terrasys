@@ -8,6 +8,8 @@
 
 `static` 包含 `index-reliability.ps1`、`map-boundaries.ps1`、`restore-boundaries.ps1` 和 `drill-validation.ps1`。这些用例用临时文件、模拟容器和故障注入测试维护及恢复脚本。运行 `recovery` 还需要真实归档和隔离的 Docker 引擎。Windows CI 会用 Windows PowerShell 5.1 和 PowerShell 7 分别执行恢复相关测试。
 
+基础版和高级版恢复用例都会执行实际健康检查脚本，模拟 Docker 和 HTTP 响应。`test_map_consistency.py` 检查并发启停与渲染覆盖范围。独立 PostGIS 测试还会验证集合更新冲突和跨日期变更线的轨迹搜索。
+
 ## 执行层级
 
 | Profile | 适用时机 | 内容 | 典型耗时与依赖 |

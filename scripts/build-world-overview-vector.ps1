@@ -22,13 +22,15 @@ Assert-NativeSuccess "Checking the pinned Planetiler image"
 
 New-Item -ItemType Directory -Force -Path $outputRoot | Out-Null
 $rootPath = [IO.Path]::GetFullPath($root)
+$localSource = Test-Path -LiteralPath (Join-Path $root 'raw/planetiler-sources/natural_earth_vector.gpkg.zip') -PathType Leaf
+$download = if ($localSource) { 'false' } else { 'true' }
 docker run --rm --memory 5g --memory-swap 6g --cpus 4 `
   -e JAVA_TOOL_OPTIONS="-Xmx4g" `
   -v "${rootPath}:/data" `
   $planetilerImage generate-custom `
   --schema=/data/config/planetiler/world-overview.yml `
   --output=/data/web/assets/overview/world-overview.staged.pmtiles `
-  --download=true `
+  "--download=$download" `
   --tmpdir=/data/tmp/planetiler-world-overview `
   --bounds=-180,-85.05112878,180,85.05112878 `
   --minzoom=0 `

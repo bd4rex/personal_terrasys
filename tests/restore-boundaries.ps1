@@ -30,6 +30,40 @@ function New-KitManifest {
   [IO.File]::WriteAllText((Join-Path $kit 'manifest.json'), ($records | ConvertTo-Json -Depth 5))
 }
 function Start-Process { $events.Add('worker') }
+# Keep the real final health script in the payload. Only intercept its I/O.
+function Invoke-WebRequest {
+  param([string]$Uri, [switch]$UseBasicParsing, [int]$TimeoutSec)
+  if (-not $Uri.StartsWith('http://127.0.0.1:19876/')) { throw 'Wrong recovery endpoint' }
+  if ($Uri.EndsWith('/healthz')) { $events.Add('health') }
+  if ($Uri.Contains('/wiki/') -and $mode -eq 'base') { throw 'Basic restore queried an advanced service' }
+  return @{StatusCode=200;RawContentLength=2MB;Content='<name>wikipedia_zh_all</name><name>wikivoyage_zh_all</name>'}
+}
+function Invoke-RestMethod {
+  param([string]$Uri,[int]$TimeoutSec)
+  switch -Wildcard ($Uri) {
+    '*/api/health' { return @{status='ok';postgis='ok'} }
+    '*/martin/catalog' { return @{tiles=[pscustomobject]@{places=@{};tracks=@{}}} }
+    '*/api/map-packs' {
+      $packs = @(@{id='demo';installed=($mode -ne 'missing-map');sizeMatches=($mode -ne 'wrong-size');url='/tiles/demo.pmtiles'})
+      return @{packs=($packs + (@(@{installed=$false})*500))}
+    }
+    '*/api/resources*' { return @{summary=@{mapPackCount=501};cache=@{state='cached'};updateChecks=@(1..9)} }
+    '*/api/weather' { return @{features=@(@{})} }
+    '*/api/nautical' { return @{type='FeatureCollection';features=@();properties=@{}} }
+    '*/api/capabilities' {
+      $available = $mode -notin @('base','unhealthy')
+      $ready = @{available=$available;coverageComplete=$true;verified=$true}
+      return @{source=[pscustomobject]@{};services=@{geocoder=$ready;routing=$ready;encyclopedia=$ready;elevation=$ready}}
+    }
+    default { throw "Unexpected request $Uri" }
+  }
+}
+function curl.exe {
+  $global:LASTEXITCODE=0
+  if ($args -contains '--range') { return '206 16384' }
+  if ($args -contains '-I') { return 'HTTP/1.1 206 Partial Content' }
+  throw "Unexpected range request"
+}
 function docker {
   $global:LASTEXITCODE = 0
   switch ($args[0]) {
@@ -82,7 +116,20 @@ function docker {
         $cfg.api | Add-Member -NotePropertyName volumes -NotePropertyValue @(@{type='bind';source=(Join-Path $destinationRoot 'data/media');target='/data/media'})
         $cfg.valhalla | Add-Member -NotePropertyName volumes -NotePropertyValue @(@{type='bind';source=(Join-Path $destinationRoot 'products/routing/valhalla');target='/custom_files'})
         if ($mode -eq 'wrong-volume') { $mapped.terrasys_postgis_data.name = 'unexpected_postgis' }
-        return (@{services=$cfg;volumes=$mapped} | ConvertTo-Json -Depth 8)
+        $cfg.postgis | Add-Member -NotePropertyName container_name -NotePropertyValue 'terrasys-postgis'
+        $vars = @{}
+        foreach ($line in Get-Content -LiteralPath (Join-Path $destinationRoot 'services/.env')) {
+          if ($line -match '^([^=]+)=(.*)$') { $vars[$Matches[1]]=$Matches[2] }
+        }
+        $dbUrl = "postgres://gis:$($vars.POSTGRES_PASSWORD)@postgis:5432/terrasys"
+        $cfg.postgis | Add-Member -NotePropertyName environment -NotePropertyValue @{POSTGRES_PASSWORD=$vars.POSTGRES_PASSWORD}
+        $cfg.nominatim | Add-Member -NotePropertyName environment -NotePropertyValue @{NOMINATIM_PASSWORD=$vars.NOMINATIM_PASSWORD}
+        $cfg.api | Add-Member -NotePropertyName environment -NotePropertyValue @{DATABASE_URL=$dbUrl}
+        $cfg.martin | Add-Member -NotePropertyName environment -NotePropertyValue @{DATABASE_URL=$dbUrl}
+        $cfg.valhalla | Add-Member -NotePropertyName environment -NotePropertyValue @{force_rebuild='False';use_tiles_ignore_pbf='True'}
+        $cfg.web | Add-Member -NotePropertyName ports -NotePropertyValue @(@{target=80;published='19876';protocol='tcp';host_ip='127.0.0.1'})
+        if ($mode -eq 'wrong-env') { $cfg.api.environment.DATABASE_URL = 'mismatch' }
+        return (@{name='services';services=$cfg;volumes=$mapped} | ConvertTo-Json -Depth 8)
       }
       if ($args -contains 'ps' -or $args -contains 'stop') { return }
       if ($args -notcontains 'up' -or $args -notcontains '--no-build' -or $args -notcontains 'never') { throw "Unexpected Compose operation $args" }
@@ -98,7 +145,8 @@ function docker {
       if ($args -contains '--format') { throw 'Mount parsing must not depend on quoted command-line templates.' }
       if ($args[1] -eq 'terrasys-postgis') {
         $owner = if ($mode -eq 'other-owner') { 'foreign' } else { $fakeVolumes.services_terrasys_postgis_data }
-        return (@{Config=@{Labels=@{'terrasys.recovery'=$owner}}; Image=$pgId; Mounts=@(@{Name='services_terrasys_postgis_data';Destination='/var/lib/postgresql/data'})} | ConvertTo-Json -Depth 5)
+        return (@{Id=('a'*64);Config=@{Labels=@{'terrasys.recovery'=$owner;'com.docker.compose.project'='services';
+          'com.docker.compose.project.working_dir'=(Join-Path $destinationRoot 'services');'com.docker.compose.service'='postgis'}}; Image=$pgId; Mounts=@(@{Name='services_terrasys_postgis_data';Destination='/var/lib/postgresql/data'})} | ConvertTo-Json -Depth 5)
       }
       if ($args[1] -eq 'terrasys-nominatim') { return '[{"Mounts":[{"Name":"services_terrasys_nominatim_data","Destination":"/var/lib/postgresql/16/main"}]}]' }
       if ($args[1] -eq 'terrasys-valhalla') {
@@ -107,7 +155,7 @@ function docker {
       throw "Unexpected inspect $args"
     }
     'cp' {
-      if ($args[1] -like 'terrasys-postgis:*') { [IO.File]::WriteAllBytes($args[-1],[byte[]]::new(2048)) }
+      if ($args[1] -like (('a'*64)+':*')) { [IO.File]::WriteAllBytes($args[-1],[byte[]]::new(2048)) }
       return
     }
     'exec' {
@@ -119,6 +167,9 @@ function docker {
       if ($args[-1] -match '/route\?') {
         $events.Add('probe')
         if ($mode -eq 'probe-fail') { return '{}' }
+        if ($mode -eq 'handoff-damage') {
+          [IO.File]::WriteAllText((Join-Path $destinationRoot 'products/tiles/pmtiles/demo.pmtiles'), 'changed')
+        }
         return '{"trip":{"legs":[{}]}}'
       }
       if ($args[-1] -match '/reverse\?') { return '{"display_name":"demo"}' }
@@ -135,7 +186,7 @@ try {
     Copy-Item -LiteralPath (Join-Path $repo $name) -Destination $out
   }
   Write-Fixture 'scripts/migrate-terrasys.ps1' '# fixture migration'
-  Write-Fixture 'scripts/health-check.ps1' '$events.Add("health"); if ($mode -eq "unhealthy") { throw "Injected unhealthy service" }'
+  Write-Fixture 'products/nautical/nautical.manifest.json' '{"features":0}'
   Write-Fixture 'scripts/catalog-utils.ps1' 'function Get-TerraSysExpandedCatalog { param($Root) return @{datasets=@(@{id="demo";name="Demo";bounds=@(118,32,119,33)})} }'
   Write-Fixture 'backups/backup/terrasys.dump' ('x' * 2048)
   Write-Fixture 'backups/backup/media/combined.jpg'
@@ -164,15 +215,28 @@ try {
     Write-Fixture "products/routing/valhalla/$name"
   }
   $hash = (Get-FileHash -LiteralPath (Join-Path $payload 'raw/osm/demo.pbf')).Hash
-  Write-Fixture 'products/osm-carto/osm-carto.manifest.json' '{"source":{"file":"raw/osm/demo.pbf"}}'
-  Write-Fixture 'products/tiles/pmtiles/demo.manifest.json' (@{source=@{sha256=$hash}} | ConvertTo-Json -Depth 5)
+  Write-Fixture 'web/config/map-catalog.json' '{"datasets":[]}'
+  Write-Fixture 'web/config/region-catalog.json' '{"datasets":[],"sourceProfiles":{},"groups":[]}'
+  Write-Fixture 'web/config/world-region-catalog.json' '{"datasets":[{"id":"demo","url":"/tiles/demo.pmtiles","manifestUrl":"/tiles/demo.manifest.json","sourceProfile":{"snapshotUrl":"mock"},"bounds":[118,32,119,33]}]}'
+  Write-Fixture 'web/config/world-region-source-overrides.json' '{"schemaVersion":1,"datasets":{}}'
+  foreach ($pair in @(@('encyclopedia','wikipedia_zh_all_mini_2026-05'),@('travel-guide','wikivoyage_zh_all_maxi_2026-06'))) {
+    Write-Fixture "products/encyclopedia/$($pair[0]).manifest.json" (@{file="products/encyclopedia/$($pair[1]).zim";bytes=7;sha256=$hash} | ConvertTo-Json)
+  }
+  Write-Fixture 'products/osm-carto/osm-carto.manifest.json' (@{source=@{file='raw/osm/demo.pbf';sha256=$hash;regions=@('demo');inputs=@(@{id='demo';sha256=$hash})}} | ConvertTo-Json -Depth 6)
+  $details = 'products/tiles/pmtiles/demo.details.hash.pmtiles'
+  Write-Fixture $details
+  Write-Fixture 'products/tiles/pmtiles/demo.manifest.json' (@{
+    source=@{file='raw/osm/demo.pbf';sha256=$hash}
+    product=@{bytes=7;sha256=$hash}
+    details=@{file=$details;bytes=7;sha256=$hash}
+  } | ConvertTo-Json -Depth 5)
   Write-Fixture 'raw/osm/china/terrasys-core.manifest.json' (@{product=@{sha256=$hash};inputs=@(@{id='demo';sha256=$hash})} | ConvertTo-Json -Depth 5)
   Write-Fixture 'shared-index-snapshot.json' (@{
     schemaVersion=1;sourceSha256=$hash;archiveSha256=$hash;routingSha256=$hash
     probes=@(@{id='demo';sha256=$hash;lat=32.02;lon=118.15;endLat=32.04;endLon=118.16;name='Town'})
   } | ConvertTo-Json -Depth 5)
   $info = @{
-    schemaVersion=6; databaseBackup='backup'; advancedCapabilities=$true; regionPacks=@(@{id='demo';source='raw/osm/demo.pbf'})
+    schemaVersion=6; databaseBackup='backup'; advancedCapabilities=$true; regionPacks=@(@{id='demo';source='raw/osm/demo.pbf';details=$details})
     nominatimIndexIncluded=$true; nominatimIndexArchive='docker/nominatim-data.tar.gz'
     osmCartoIncluded=$true; osmCartoArchive='docker/osm-carto-data.tar.gz'
     operationalResources=@(); includesDockerImages=$true; dockerImages=$refs; dockerImageIds=$ids
@@ -186,11 +250,32 @@ try {
   Assert-Result (($events -join ',') -eq 'load') 'Touched a volume before configuration checks'
   Assert-Result (-not (Test-Path -LiteralPath (Join-Path $destinationRoot 'services/compose.override.yaml'))) 'Copied unlisted override'
   Assert-Result (-not (Select-String -LiteralPath (Join-Path $destinationRoot 'services/.env') -Pattern 'POSTGIS_VOLUME_NAME' -Quiet)) 'Copied a stale .env'
+  $script:mode = 'wrong-env'
+  Expect-Rejection { & $restore -KitDirectory $kit -TargetDirectory $destinationRoot -Resume } 'Unexpected database credentials'
+  Assert-Result (($events -join ',') -eq 'load') 'Touched a volume with incorrect credentials'
   $script:mode = 'probe-fail'
   Expect-Rejection { & $restore -KitDirectory $kit -TargetDirectory $destinationRoot -Resume } 'Route probe failed'
   Assert-Result (($events -join ',') -eq 'load,postgis,pg_restore,media,tar,tar,dependencies,probe') "Wrong publication order: $events"
   . (Join-Path $repo 'scripts/recovery-checks.ps1')
   Expect-Rejection { Assert-TerraSysRestoreComplete $destinationRoot } 'Resume'
+  $tile = Join-Path $destinationRoot 'products/tiles/pmtiles/demo.pmtiles'
+  foreach ($damage in @('x','sameLen')) {
+    [IO.File]::WriteAllText($tile, $damage)
+    Expect-Rejection { & $restore -KitDirectory $kit -TargetDirectory $destinationRoot -Resume } 'Restored file changed.*demo.pmtiles'
+    Assert-Result (-not ($events -contains 'publish')) 'Published corrupt map'
+  }
+  Copy-Item -LiteralPath (Join-Path $payload 'products/tiles/pmtiles/demo.pmtiles') -Destination $tile -Force
+  $detailTarget = Join-Path $destinationRoot $details
+  Remove-Item -LiteralPath $detailTarget -Force
+  Expect-Rejection { & $restore -KitDirectory $kit -TargetDirectory $destinationRoot -Resume } 'Restored file changed.*demo.details'
+  Copy-Item -LiteralPath (Join-Path $payload $details) -Destination $detailTarget
+  foreach ($name in @('TERRASYS_HTTP_PORT','POSTGRES_PASSWORD','NOMINATIM_PASSWORD','VALHALLA_FORCE_REBUILD','TERRASYS_BIND_ADDRESS')) {
+    $prior = [Environment]::GetEnvironmentVariable($name)
+    try {
+      [Environment]::SetEnvironmentVariable($name, 'fixture')
+      Expect-Rejection { Assert-TerraSysRecoveryEnvironment } $name
+    } finally { [Environment]::SetEnvironmentVariable($name, $prior) }
+  }
   $script:mode = 'other-owner'
   Expect-Rejection { & $restore -KitDirectory $kit -TargetDirectory $destinationRoot -Resume } 'does not belong'
   $envFile = Join-Path $destinationRoot 'services/.env'
@@ -207,13 +292,17 @@ try {
     Expect-Rejection { & $restore -KitDirectory $kit -TargetDirectory $destinationRoot -Resume } 'file changed'
   }
   finally { [IO.File]::WriteAllBytes($helper,$content) }
+  $script:mode = 'handoff-damage'
+  Expect-Rejection { & $restore -KitDirectory $kit -TargetDirectory $destinationRoot -Resume } 'Recovered map changed before publication'
+  Assert-Result (-not ($events -contains 'publish')) 'Published a map changed after validation'
+  Copy-Item -LiteralPath (Join-Path $payload 'products/tiles/pmtiles/demo.pmtiles') -Destination $tile -Force
   $script:mode = 'unhealthy'
-  Expect-Rejection { & $restore -KitDirectory $kit -TargetDirectory $destinationRoot -Resume } 'Injected unhealthy service'
+  Expect-Rejection { & $restore -KitDirectory $kit -TargetDirectory $destinationRoot -Resume } "Prepared advanced capability 'geocoder' is not ready"
   Expect-Rejection { Assert-TerraSysRestoreComplete $destinationRoot } 'Resume'
   Assert-Result (-not ($events -contains 'worker')) 'Worker started before health checks passed.'
   $script:mode = 'normal'
   & $restore -KitDirectory $kit -TargetDirectory $destinationRoot -Resume
-  $expected = 'load,postgis,pg_restore,media,tar,tar,dependencies,probe,' +
+  $expected = 'load,postgis,pg_restore,media,tar,tar,dependencies,probe,postgis,media,dependencies,probe,' +
     'postgis,media,dependencies,probe,publish,health,postgis,media,dependencies,probe,publish,health,worker'
   Assert-Result (($events -join ',') -eq $expected) "Unexpected resume actions: $events"
   Assert-TerraSysRestoreComplete $destinationRoot
@@ -221,8 +310,37 @@ try {
   try { Expect-Rejection { Enter-TerraSysServiceStart $destinationRoot -ForRestore } 'lock|used|in use|another process|使用' }
   finally { $lock.Dispose() }
 
+  $health = Join-Path $destinationRoot 'scripts/health-check.ps1'
+  $script:mode = 'missing-map'
+  Expect-Rejection { & $health -BaseUrl 'http://127.0.0.1:19876' -RecoveryInfo $info } 'Missing archived region'
+  $script:mode = 'wrong-size'
+  Expect-Rejection { & $health -BaseUrl 'http://127.0.0.1:19876' -RecoveryInfo $info } 'incomplete or unexpected'
+  # Run the entire basic profile. No advanced dependencies are available and
+  # the core manifest written by startup is the empty object.
+  foreach ($relative in @('services/.env','services/compose.override.yaml','shared-index-snapshot.json',
+      'raw/osm/china/terrasys-core-latest.osm.pbf','raw/osm/china/terrasys-core.manifest.json')) {
+    Move-Item -LiteralPath (Join-Path $payload $relative) -Destination (Join-Path $fixture ([IO.Path]::GetFileName($relative)))
+  }
+  $savedInfo = $info.Clone()
+  $info.advancedCapabilities=$false
+  $info.nominatimIndexIncluded=$false
+  $info.osmCartoIncluded=$false
+  Write-Fixture '../../kit-info.json' ($info | ConvertTo-Json -Depth 6)
+  New-KitManifest
+  $events.Clear()
+  $fakeVolumes.Clear()
+  $script:mode='base'
+  $destinationRoot = Join-Path $fixture 'base-target'
+  & $restore -KitDirectory $kit -TargetDirectory $destinationRoot
+  Assert-TerraSysRestoreComplete $destinationRoot
+  Assert-Result (($events -join ',') -eq 'load,postgis,pg_restore,media,publish,health,worker') "Basic startup failed: $events"
+  & (Join-Path $destinationRoot 'scripts/health-check.ps1') -BaseUrl 'http://127.0.0.1:19876' | Out-Null
+  foreach ($relative in @('raw/osm/china/terrasys-core-latest.osm.pbf','raw/osm/china/terrasys-core.manifest.json')) {
+    Move-Item -LiteralPath (Join-Path $fixture ([IO.Path]::GetFileName($relative))) -Destination (Join-Path $payload $relative)
+  }
+  $info = $savedInfo
   # Recreate a v5 payload with no shared-index registration helper.
-  foreach ($relative in @('services/.env','services/compose.override.yaml','shared-index-snapshot.json','scripts/shared-index-support.ps1')) {
+  foreach ($relative in @('scripts/shared-index-support.ps1')) {
     Move-Item -LiteralPath (Join-Path $payload $relative) -Destination (Join-Path $fixture ([IO.Path]::GetFileName($relative)))
   }
   $contract.requiredFiles = @($contract.requiredFiles | Where-Object { $_ -ne 'scripts/shared-index-support.ps1' })

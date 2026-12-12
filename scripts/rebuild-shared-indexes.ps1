@@ -82,9 +82,10 @@ function Invoke-Compose([string[]]$Arguments, [string]$Operation) {
 function Get-ActiveMount([string]$Container, [string]$Destination, [string]$Property) {
   $inspect = (docker inspect $Container | ConvertFrom-Json)[0]
   Assert-NativeSuccess "Inspecting $Container"
-  $mount = $inspect.Mounts | Where-Object { $_.Destination -eq $Destination } | Select-Object -First 1
-  if (-not $mount) { throw "$Container does not mount $Destination." }
-  return [string]$mount.$Property
+  $mounts = @($inspect.Mounts | Where-Object { $_.Destination -eq $Destination })
+  if ($mounts.Count -ne 1 -or -not $mounts[0].$Property) { throw "$Container does not mount $Destination." }
+  if ($Property -eq 'Source') { return Resolve-TerraSysDockerHostPath $mounts[0].Source }
+  return [string]$mounts[0].$Property
 }
 
 function New-CapabilitySourceLink([string]$Destination) {
@@ -182,6 +183,12 @@ if (-not (Get-Command docker -ErrorAction SilentlyContinue)) { throw "Docker is 
 docker info *> $null
 Assert-NativeSuccess "Checking Docker"
 
+if (Test-Path -LiteralPath (Join-Path $root 'data/restore-recovery/image-ids.json') -PathType Leaf) {
+  . (Join-Path $PSScriptRoot 'offline-kit-support.ps1')
+  $nominatimImage = Resolve-TerraSysLocalImage $root $nominatimImage
+  $valhallaImage = Resolve-TerraSysLocalImage $root $valhallaImage
+}
+
 if ($env:NOMINATIM_VOLUME_NAME -or $env:VALHALLA_DATA_PATH) { throw 'Remove process overrides for shared index mounts before switching.' }
 $indexMaintenance = Split-Path -Parent $statePath
 New-Item -ItemType Directory -Force -Path $indexMaintenance | Out-Null
@@ -198,6 +205,13 @@ try {
   $previousNominatimVolume = Get-ActiveMount "terrasys-nominatim" "/var/lib/postgresql/16/main" "Name"
   $previousRoutingPath = Get-ActiveMount "terrasys-valhalla" "/custom_files" "Source"
   if (-not $previousNominatimVolume -or -not $previousRoutingPath) { throw "The active index pointers could not be identified." }
+  if (Test-Path -LiteralPath $statePath -PathType Leaf) {
+    $recorded = Get-Content -Encoding UTF8 -Raw -LiteralPath $statePath | ConvertFrom-Json
+    if ($recorded.active -and ($recorded.active.nominatimVolume -cne $previousNominatimVolume -or
+        -not (Test-TerraSysDockerHostPath $recorded.active.valhallaPath $previousRoutingPath))) {
+      throw 'The active shared index mounts differ from the recorded installation.'
+    }
+  }
   $report.previous = [ordered]@{ nominatimVolume = $previousNominatimVolume; valhallaPath = $previousRoutingPath }
   $previousManifestHash = (Get-FileHash -LiteralPath (Join-Path $publishedCore 'terrasys-core.manifest.json')).Hash
 
@@ -320,7 +334,7 @@ try {
   if ((Test-Path -LiteralPath $switchJournal) -or
       (Get-FileHash -LiteralPath (Join-Path $publishedCore 'terrasys-core.manifest.json')).Hash -ne $previousManifestHash -or
       (Get-ActiveMount 'terrasys-nominatim' '/var/lib/postgresql/16/main' 'Name') -ne $previousNominatimVolume -or
-      (Get-ActiveMount 'terrasys-valhalla' '/custom_files' 'Source') -ne $previousRoutingPath) {
+      -not (Test-TerraSysDockerHostPath $previousRoutingPath (Get-ActiveMount 'terrasys-valhalla' '/custom_files' 'Source'))) {
     throw 'Active indexes changed during the candidate build.'
   }
   Assert-TerraSysIndexInputs $root $candidateCapabilityManifest
@@ -347,6 +361,11 @@ try {
   Invoke-Compose @("up", "-d", "--force-recreate", "nominatim", "valhalla") "Activating the validated shared indexes"
   Wait-Healthy "terrasys-nominatim" 20
   Wait-Healthy "terrasys-valhalla" 20
+  $liveRouting = Get-ActiveMount 'terrasys-valhalla' '/custom_files' 'Source'
+  if (-not (Test-TerraSysDockerHostPath $candidateRoutingFinal $liveRouting) -or
+      (Get-ActiveMount 'terrasys-nominatim' '/var/lib/postgresql/16/main' 'Name') -cne $candidateNominatimVolume) {
+    throw 'The promoted services do not mount the verified shared indexes.'
+  }
   Invoke-Compose @("up", "-d", "--force-recreate", "api") "Refreshing the API index mounts"
   Wait-Healthy "terrasys-api" 10
   Invoke-Compose @("up", "-d", "--force-recreate", "web") "Refreshing the local web entry"
@@ -371,9 +390,13 @@ try {
     lastBuildMapAvailable = $true
     switchSeconds = $report.switchSeconds
   }
-  Assert-TerraSysIndexInputs $root $candidateCapabilityManifest
-  Write-TerraSysMapJournal $statePath $state
-  $report.success = $true
+  $scopeLease = Enter-TerraSysMapScope $root
+  try {
+    Assert-TerraSysIndexInputs $root $candidateCapabilityManifest
+    Write-TerraSysMapJournal $statePath $state
+    $report.success = $true
+  }
+  finally { $scopeLease.Dispose() }
   Remove-Item -LiteralPath $switchJournal -Force -ErrorAction SilentlyContinue
   if (-not (Test-Path -LiteralPath $switchJournal)) { Remove-TerraSysCoreSnapshots $root $switchRecord -Committed }
   Write-Host "Candidate indexes are active. The old versions are retained for rollback."
@@ -401,7 +424,7 @@ finally {
 
 if ($report.success) {
   try {
-    & (Join-Path $PSScriptRoot "prune-shared-index-versions.ps1") -KeepPrevious 1 -ConfirmPrune | Out-Host
+    & (Join-Path $PSScriptRoot "prune-shared-index-versions.ps1") -KeepPrevious 1 -ConfirmPrune -BuildLease $buildLock | Out-Host
   }
   catch {
     Write-Warning "The new indexes are active, but obsolete-version cleanup needs attention: $($_.Exception.Message)"

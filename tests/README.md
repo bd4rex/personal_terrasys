@@ -8,6 +8,8 @@ This suite turns regressions found during the project's iterative development in
 
 The static profile includes `index-reliability.ps1`, `map-boundaries.ps1`, `restore-boundaries.ps1` and `drill-validation.ps1`. They run the actual maintenance and recovery scripts against temporary files, simulated containers and controlled failures. The recovery profile additionally needs real archives and an isolated Docker engine. Windows CI exercises the recovery scripts under Windows PowerShell 5.1 as well as PowerShell 7.
 
+The restore fixtures execute the real health script for both basic and advanced profiles. They simulate the Docker and HTTP calls. `test_map_consistency.py` adds concurrent map activation and renderer coverage checks. The dedicated PostGIS run also verifies collection update conflicts and track search at the antimeridian.
+
 ## Execution profiles
 
 | Profile | When to use it | Coverage | Typical cost and dependencies |

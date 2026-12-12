@@ -108,26 +108,3 @@ function Assert-TerraSysReverseProbes {
     }
   }
 }
-
-function Get-TerraSysElevationProbe([string]$Root) {
-  foreach ($file in Get-ChildItem -LiteralPath $Root -Recurse -File -Filter '*.hgt') {
-    if ($file.Name -cnotmatch '^([NS])(\d{2})([EW])(\d{3})\.hgt$' -or $file.Length -notin @(2884802,25934402)) { continue }
-    $lat = [int]$Matches[2]
-    $lon = [int]$Matches[4]
-    if ($Matches[1] -eq 'S') { $lat = -$lat }
-    if ($Matches[3] -eq 'W') { $lon = -$lon }
-    $size = [int][math]::Sqrt($file.Length/2)
-    $step = [int](($size-1)/10)
-    $stream = [IO.File]::OpenRead($file.FullName)
-    try {
-      for ($row=$step; $row -lt $size-1; $row+=$step) {
-        for ($col=$step; $col -lt $size-1; $col+=$step) {
-          $stream.Position = 2*($row*$size+$col)
-          if ($stream.ReadByte() -eq 128 -and $stream.ReadByte() -eq 0) { continue }
-          return @{lon=$lon+$col/($size-1);lat=$lat+1-$row/($size-1)}
-        }
-      }
-    } finally { $stream.Dispose() }
-  }
-  throw 'No usable elevation sample in the archived grids.'
-}

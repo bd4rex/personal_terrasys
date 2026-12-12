@@ -17,7 +17,7 @@ function Expect-DrillFailure([scriptblock]$Action, [string]$Message) {
   try { & $Action | Out-Null } catch { if ($_.Exception.Message -match $Message) { return }; throw }
   throw "Expected failure matching $Message"
 }
-function Write-DrillReceipt([string]$Directory, [int]$Version = 2, [bool]$Complete = $true) {
+function Write-DrillReceipt([string]$Directory, [int]$Version = 3, [bool]$Complete = $true) {
   $manifest = Join-Path $Directory 'manifest.json'
   Write-DrillFile $manifest '[]'
   Write-DrillFile (Join-Path $Directory 'kit-info.json') ($info | ConvertTo-Json -Depth 5)
@@ -37,12 +37,19 @@ function docker {
   $command = $args -join ' '
   if ($command -notlike '--context fixture *') { throw "Unexpected Docker context" }
   if ($args[2] -eq 'network' -and $args[3] -eq 'inspect') { return 'true' }
+  if ($args[2] -eq 'run' -and ($args -contains 'tool-osmium' -or $args -contains 'tool-planetiler')) {
+    Assert-Drill ($args -contains '--pull=never' -and $args -contains 'none') 'Build tool started without full offline isolation'
+    $calls.Add($command)
+    if ($toolMissing) { $global:LASTEXITCODE=1 }
+    return
+  }
   if ($args[2] -eq 'run' -and $args -contains '--urlRootLocation=/wiki') {
     $calls.Add($args[-2..-1] -join ' ')
   }
   if ($args[2] -ne 'exec') { return }
   $code = [string]$args[-1]
   if ($args -contains 'psql') {
+    if ($code -like '*SELECT DISTINCT stored_path*') { return '{"files":[]}' }
     if ($code -like 'SELECT encode*') { return [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("O'Brien Lake")) }
     return "0|0|0|$referenceCount|0|9"
   }
@@ -92,10 +99,10 @@ try {
   Copy-Item -LiteralPath (Join-Path $repo 'scripts/test-offline-recovery.ps1') -Destination $drill
   Copy-Item -LiteralPath (Join-Path $repo 'scripts/index-probes.ps1') -Destination $scripts
   Write-DrillFile (Join-Path $scripts 'catalog-utils.ps1') '# fixture'
-  Write-DrillFile (Join-Path $scripts 'verify-offline-kit.ps1') 'param($KitDirectory,[switch]$NoReceipt) @{ProjectComplete=$true;RebuildReady=$true;AdvancedReady=$true}'
-  Write-DrillFile (Join-Path $scripts 'recovery-checks.ps1') 'function Assert-TerraSysRestoredMedia { return 0 }'
+  Write-DrillFile (Join-Path $scripts 'verify-offline-kit.ps1') 'param($KitDirectory,[switch]$NoReceipt) @{ProjectComplete=$true;RebuildReady=$true;AdvancedReady=$true;ElevationProbe=@{lon=-149.9;lat=61.9}}'
+  Copy-Item -LiteralPath (Join-Path $repo 'scripts/recovery-checks.ps1') -Destination $scripts
   Write-DrillFile (Join-Path $scripts 'recovery-images.ps1') @'
-function Initialize-TerraSysRecoveryImages { return @{postgis='pg';api='api';martin='martin';nginx='web';kiwix='wiki';valhalla='route';nominatim='nom';osmCarto='carto'} }
+function Initialize-TerraSysRecoveryImages { return @{postgis='pg';api='api';martin='martin';nginx='web';kiwix='wiki';valhalla='route';nominatim='nom';osmCarto='carto';osmium='tool-osmium';planetiler='tool-planetiler'} }
 function Assert-TerraSysRecoveryContainer {}
 '@
   Write-DrillFile (Join-Path $scripts 'shared-index-support.ps1') @'
@@ -111,8 +118,8 @@ function Register-TerraSysSharedIndexes {
     nominatimIndexIncluded=$true; osmCartoIncluded=$true; nominatimIndexArchive='docker/nom.tar.gz'; osmCartoArchive='docker/carto.tar.gz'
   }
   Write-DrillReceipt $kit
-  Write-DrillReceipt (Join-Path $kitRoot '02-obsolete') 1
-  Write-DrillReceipt (Join-Path $kitRoot '03-data-only') 2 $false
+  Write-DrillReceipt (Join-Path $kitRoot '02-obsolete') 2
+  Write-DrillReceipt (Join-Path $kitRoot '03-data-only') 3 $false
   Write-DrillReceipt (Join-Path $kitRoot '04-stale')
   Write-DrillFile (Join-Path $kitRoot '04-stale/manifest.json') '[{}]'
   Write-DrillFile (Join-Path $kitRoot '05-broken/verification.json') 'partial'
@@ -135,9 +142,13 @@ function Register-TerraSysSharedIndexes {
   Write-DrillFile $gridPath ''
   [IO.File]::WriteAllBytes($gridPath, (New-Object byte[] (1201 * 1201 * 2)))
 
+  $toolMissing = $true
+  Expect-DrillFailure { & $drill -RecoveryContext fixture } 'Starting the archived Osmium tool'
+  $toolMissing = $false
   & $drill -RecoveryContext fixture | Out-Null
-  $audit = Get-ChildItem -LiteralPath (Join-Path $fixture 'runtime/recovery-audit') -Filter '*.json' | Select-Object -First 1
+  $audit = Get-ChildItem -LiteralPath (Join-Path $fixture 'runtime/recovery-audit') -Filter '*.json' | Where-Object { (Get-Content -Raw -LiteralPath $_.FullName | ConvertFrom-Json).success } | Select-Object -First 1
   $report = Get-Content -Raw -LiteralPath $audit.FullName | ConvertFrom-Json
+  Assert-Drill ($report.buildToolsVerified -and ($calls -match 'tool-planetiler')) 'Offline build dependencies were not started'
   Assert-Drill ($report.success -and $report.kit -eq $kit) 'Did not select the verified current full kit'
   Assert-Drill ($report.checks.regionPacks -eq 1 -and $report.checks.exportFeatures -eq 0 -and $report.checks.nauticalFeatures -eq 0) 'Valid single-pack or empty counts rejected'
   Assert-Drill ([bool]($calls -match 'osm-carto/tile/8/21/72.png')) 'Carto did not use the local probe'

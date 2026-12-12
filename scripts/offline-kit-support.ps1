@@ -5,12 +5,29 @@ function Get-TerraSysOfflineKitContract {
   return $contract
 }
 
+function Resolve-TerraSysLocalImage {
+  param([string]$Root, [string]$Reference)
+  if ($Reference -notmatch '(?:^|@)(sha256:[a-f0-9]{64})$') { return $Reference }
+  $digest = $Matches[1]
+  $path = Join-Path $Root 'data/restore-recovery/image-ids.json'
+  if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return $Reference }
+  $mapping = Get-Content -Raw -Encoding UTF8 -LiteralPath $path | ConvertFrom-Json
+  if ($mapping.schemaVersion -ne 1 -or -not $mapping.images) { throw 'Invalid recovered image mapping.' }
+  $record = $mapping.images.PSObject.Properties[$digest]
+  if (-not $record) { return $Reference } # A later release may have a different pin.
+  $id = [string]$record.Value
+  if ($id -notmatch '^sha256:[a-f0-9]{64}$') { throw "Invalid local image identity for $Reference." }
+  $actual = docker image inspect --format '{{.Id}}' $id
+  if ($LASTEXITCODE -ne 0 -or $actual -ne $id) { throw "Missing or changed recovered image for $Reference." }
+  return $id
+}
+
 function Get-TerraSysToolImage {
   param([Parameter(Mandatory = $true)][string]$Root, [Parameter(Mandatory = $true)][string]$Name)
   $contract = Get-TerraSysOfflineKitContract -Root $Root
   $property = $contract.images.PSObject.Properties[$Name]
   if (-not $property -or -not [string]$property.Value) { throw "Unknown offline image: $Name" }
-  return [string]$property.Value
+  return Resolve-TerraSysLocalImage -Root $Root -Reference ([string]$property.Value)
 }
 
 function Get-TerraSysOfflineKitMissingImages {
@@ -62,10 +79,11 @@ function Get-TerraSysOfflineKitImages {
 }
 
 function Get-TerraSysOfflineImageIds {
-  param([Parameter(Mandatory = $true)][string[]]$Images)
+  param([Parameter(Mandatory = $true)][string]$Root, [Parameter(Mandatory = $true)][string[]]$Images)
   $identities = [ordered]@{}
   foreach ($image in $Images) {
-    $identity = docker image inspect --format '{{.Id}}' $image
+    $reference = Resolve-TerraSysLocalImage -Root $Root -Reference $image
+    $identity = docker image inspect --format '{{.Id}}' $reference
     if ($LASTEXITCODE -ne 0 -or $identity -notmatch '^sha256:[0-9a-f]{64}$') {
       throw "Cannot resolve the local Docker image ID for $image."
     }
@@ -108,7 +126,8 @@ function Copy-TerraSysOfflineProject {
 }
 
 function Export-TerraSysDatabaseVolume {
-  param([string]$Container, [string]$Volume, [string]$Directory, [string]$Archive)
+  param([string]$Container, [string]$Volume, [string]$Directory, [string]$Archive,
+    [string]$Image = 'postgis/postgis@sha256:1d95a92144c40198b46908fd92ac365e85d35eaf31bfc36f06c2c09a090c0538')
   function Get-SnapshotContainerState {
     $state = docker inspect --format '{{json .State}}' $Container
     if ($LASTEXITCODE -ne 0 -or -not $state) { throw "Cannot inspect $Container for snapshot." }
@@ -128,7 +147,7 @@ function Export-TerraSysDatabaseVolume {
       throw "$Container did not stop cleanly. Snapshot aborted."
     }
     docker run --rm -v "${Volume}:/source:ro" -v "${Directory}:/backup" `
-      postgis/postgis@sha256:1d95a92144c40198b46908fd92ac365e85d35eaf31bfc36f06c2c09a090c0538 `
+      $Image `
       tar -C /source -czf "/backup/$Archive" .
     if ($LASTEXITCODE -ne 0) { throw "Archiving $Container failed." }
     $final = Get-SnapshotContainerState

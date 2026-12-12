@@ -58,6 +58,38 @@ function Set-TerraSysRecoveryImages {
   # An ID can run directly in Docker. Compose also needs a valid named image
   # to avoid treating the ID as a registry name or attempting a remote pull.
   param([string]$Root, [object]$Images, [string]$RecoveryId)
+  $contract = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $Root 'config/offline-kit.json') | ConvertFrom-Json
+  $resolved = [ordered]@{}
+  foreach ($definition in $contract.images.PSObject.Properties) {
+    $reference = [string]$definition.Value
+    $id = [string]$Images.($definition.Name)
+    if ($id -notmatch '^sha256:[a-f0-9]{64}$') { throw "Missing verified local image ID for $reference" }
+    if ($reference -match '@(sha256:[a-f0-9]{64})$') {
+      # All allowed mirrors for the same digest share this config ID. Keep
+      # the mapping outside the project payload and the API's writable mounts.
+      $resolved[$Matches[1]] = $id
+    }
+    elseif ($reference -in @('terrasys-osmium:1','terrasys-api:1','terrasys-ui-test:suite')) {
+      # Local builds use explicit names. Loading an archive by ID may lose
+      # these tags. Never replace a different installation's existing tag.
+      $preference = $ErrorActionPreference
+      try {
+        $ErrorActionPreference = 'SilentlyContinue'
+        $existing = docker image inspect --format '{{.Id}}' $reference 2>$null
+      }
+      finally { $ErrorActionPreference = $preference }
+      if ($LASTEXITCODE -eq 0 -and $existing) {
+        if ($existing -ne $id) { throw "Conflicting local image tag: $reference" }
+      }
+      else {
+        docker image tag $id $reference
+        if ($LASTEXITCODE -ne 0) { throw "Could not restore local image tag $reference." }
+      }
+    }
+  }
+  $directory = Join-Path $Root 'data/restore-recovery'
+  New-Item -ItemType Directory -Force -Path $directory | Out-Null
+  Write-TerraSysMapJournal (Join-Path $directory 'image-ids.json') @{schemaVersion=1; recoveryId=$RecoveryId; images=$resolved}
   $aliases = [ordered]@{}
   foreach ($key in @('postgis','martin','api','nginx','osmCarto','nominatim','valhalla','kiwix')) {
     $id = [string]$Images.$key

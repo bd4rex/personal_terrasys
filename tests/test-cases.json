@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-11",
+  "updatedAt": "2026-12-12",
   "profiles": {
     "static": "Repository contracts that need neither Docker nor running TerraSys services.",
     "browser": "Static contracts, service health, and all browser regressions.",
@@ -275,6 +275,8 @@
       "assertions": [
         "Standard NDJSON initialize responds without waiting for stdin EOF.",
         "Invalid GPX and failed later inserts do not leave partial records.",
+        "Track descriptions survive GPX export and import. Short tracks and segments have separate skip counts.",
+        "Collection updates reject stale timestamps and duplicate names without overwriting existing notes.",
         "Dedicated optional PostGIS tests check ground distances, nearby boundaries, and idempotent distance migration."
       ],
       "evidence": "MCP subprocess and FastAPI HTTP transaction fixtures; distance and migration SQL checks require an explicit dedicated PostGIS test database."
@@ -288,6 +290,9 @@
       "automation": ["tests/frontend-reliability.cjs"],
       "assertions": [
         "Slow polling reuses in-flight work and disabled layers stop querying.",
+        "Edits made during submission, custom categories and tags containing commas survive a save.",
+        "Track navigation follows the start, nearby checks follow segments and centering handles the antimeridian.",
+        "Failed upstream checks stay unconfirmed and links scroll to the intended pack.",
         "Route edits invalidate old responses and saved geometry uses its original input snapshot.",
         "Empty installed catalogs and reversed or dismissed search responses are handled correctly.",
         "Repeated place submits, late editor responses, GPX refresh failures and partially accepted task batches cannot overwrite later user actions."
@@ -300,12 +305,14 @@
       "area": "recovery",
       "risk": "Interrupted file replacement or database restore can mix versions or discard the only usable recovery snapshot.",
       "profiles": ["static", "browser", "full", "recovery"],
-      "automation": ["tests/operations-reliability.ps1", "tests/backup-reliability.ps1"],
+      "automation": ["tests/operations-reliability.ps1", "tests/backup-reliability.ps1", "tests/restore-boundaries.ps1", "tests/recovery-regressions.ps1"],
       "assertions": [
         "Incomplete detail builds do not replace the active map.",
         "Every map activation failure point can restore consistent file pairs.",
         "Interrupted recovery can itself be retried without consuming original snapshots.",
         "Personal restore failures preserve database/media checkpoints and coordinate service availability.",
+        "Restore rejects a different installation, mount or database container and conflicting Compose environment overrides.",
+        "Both service profiles run final health checks. Resume rechecks map content and never reimports confirmed personal data.",
         "Same-second backups use separate staging and dump paths. Missing or damaged media prevents publication and pruning."
       ],
       "evidence": "Temporary-directory failure injection, simulated Docker, and termination of test-owned processes; no production database or map changes."
@@ -316,16 +323,33 @@
       "area": "recovery",
       "risk": "A hash-valid package can still omit required build inputs or include image metadata inconsistent with build scripts.",
       "profiles": ["static", "browser", "full", "recovery"],
-      "automation": ["tests/offline-kit-reliability.ps1", "tests/offline-map-reliability.ps1"],
+      "automation": ["tests/offline-kit-reliability.ps1", "tests/offline-map-reliability.ps1", "tests/advanced-kit-reliability.ps1", "tests/drill-validation.ps1"],
       "assertions": [
         "Required configurations and Linux entry points survive empty-directory restore.",
         "Repeated refresh excludes transient verification receipts.",
+        "Corrupt ZIMs, void grids and mismatched Carto inputs cannot displace complete archives. Refresh preserves the archived catalog.",
+        "Build tools work from restored image IDs when original registry references are unavailable.",
         "Map snapshot copying respects mutation locks and rejects source hash mismatches.",
         "Image inventory uses the build dependency digest and rejects mismatched overrides.",
         "Refresh preserves prior checksums and validates the nested backup. Retention protects the last complete kit.",
         "Full recovery rejects a warm daemon, missing images, failed archive load and conflicting runtime image IDs."
       ],
       "evidence": "Temporary project copy, refresh, verification and empty-directory restore; archive metadata checks do not replace real Docker load and offline rebuild drills."
+    },
+    {
+      "id": "TC-RELIABILITY-006",
+      "title": "Region changes preserve valid map and renderer coverage",
+      "area": "maintenance",
+      "risk": "Concurrent activation, stale renderer inputs or late cancellation can leave mismatched maps.",
+      "profiles": ["static", "browser", "full", "recovery"],
+      "automation": ["tests/test_map_consistency.py", "tests/map-boundaries.ps1", "tests/index-reliability.ps1"],
+      "assertions": [
+        "Concurrent changes keep one enabled region and give running derivatives a queued successor.",
+        "Confirmed map changes retain follow-up work across late cancellations and retries.",
+        "Carto checks the current input set before commit and both APIs agree on coverage.",
+        "Routing pruning validates host paths, active state and mounts before removal."
+      ],
+      "evidence": "Temporary map snapshots, concurrent FastAPI clients and simulated Docker mounts."
     },
     {
       "id": "TC-RELIABILITY-005",
@@ -337,6 +361,7 @@
       "assertions": [
         "Failed owner deletion retains all photos, cleanup retries use physical paths, and partial uploads are repaired.",
         "ZIP exports fail on missing or corrupt media and concurrent responses deliver separate snapshots.",
+        "Disconnected and cancelled exports clean up scratch archives. An unreadable kit disk leaves other inventory usable.",
         "Worker claims and command preparation honor cancellation. PostGIS checks verify cascading deletes and GPX retries."
       ],
       "evidence": "FastAPI requests, temporary files, PowerShell worker fixtures and dedicated PostGIS transactions."

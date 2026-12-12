@@ -43,7 +43,7 @@ if ($SkipDockerImages -and $info.PSObject.Properties['includesDockerImages'] -an
 }
 
 $verifier = Join-Path $PSScriptRoot "verify-offline-kit.ps1"
-& $verifier -KitDirectory $original -NoReceipt | Out-Null
+$oldVerification = & $verifier -KitDirectory $original -NoReceipt
 $oldEntries = Get-Content -Encoding UTF8 -Raw -LiteralPath (Join-Path $original 'manifest.json') | ConvertFrom-Json
 $covered = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
 foreach ($entry in $oldEntries) { [void]$covered.Add(([string]$entry.Path).Replace('\','/')) }
@@ -67,8 +67,19 @@ New-Item -ItemType Directory -Path (Join-Path $stage 'docker') | Out-Null
 
 Copy-TerraSysOfflineProject -Root $root -Destination $payload
 
-# The map settings and index evidence belong to the archived data snapshot.
-# Keep them with the retained files even when the live machine has moved on.
+# Keep map catalogs, overrides and derived files from the same publication.
+# Skip even newly introduced overrides that were absent on the source host.
+if ($info.PSObject.Properties['regionPacks'] -and $info.regionPacks) {
+  foreach ($catalogName in @('map-catalog','region-catalog','world-region-catalog','world-region-source-overrides')) {
+    $relative = "payload/TerraSys/web/config/$catalogName.json"
+    $candidate = Join-Path $stage $relative
+    if ($covered.Contains($relative)) {
+      New-Item -ItemType Directory -Force -Path (Split-Path -Parent $candidate) | Out-Null
+      Copy-Item -LiteralPath (Join-Path $original $relative) -Destination $candidate -Force
+    }
+    elseif (Test-Path -LiteralPath $candidate) { Remove-Item -LiteralPath $candidate -Force }
+  }
+}
 
 Copy-Item -LiteralPath (Join-Path $root "docs\OFFLINE_RECOVERY.md") -Destination (Join-Path $kit "README-OFFLINE.md") -Force
 Copy-Item -LiteralPath (Join-Path $root "scripts\restore-offline-kit.ps1") -Destination (Join-Path $kit "restore-offline-kit.ps1") -Force
@@ -76,10 +87,11 @@ Copy-Item -LiteralPath (Join-Path $root "scripts\verify-offline-kit.ps1") -Desti
 
 if (-not $SkipDockerImages) {
   Write-Host "Refreshing Docker image archive..."
-  $imageIds = Get-TerraSysOfflineImageIds -Images $images
+  $imageIds = Get-TerraSysOfflineImageIds -Root $root -Images $images
   $archive = Join-Path $kit "docker/terrasys-images.tar"
   $stagedArchive = "$archive.staged"
-  docker save --output $stagedArchive $images
+  $saveIds = @($imageIds.Values | Select-Object -Unique)
+  docker save --output $stagedArchive @saveIds
   if ($LASTEXITCODE -ne 0) { throw "Docker image export failed; previous archive retained." }
   Move-Item -LiteralPath $stagedArchive -Destination $archive -Force
 }
@@ -122,6 +134,17 @@ foreach ($entry in $oldEntries) {
 # Preserve the old digests for every retained file, including the nested backup.
 [IO.File]::WriteAllText($manifestPath, (ConvertTo-Json -InputObject ($manifest + $retained.ToArray()) -Depth 4), $utf8)
 $result = & $verifier -KitDirectory $stage
+if (@($oldVerification.Capabilities | Where-Object { $_ -notin $result.Capabilities }).Count) {
+  throw 'Refusing to replace a recovery kit with a less capable refresh.'
+}
+if ($info.PSObject.Properties['regionPacks'] -and $info.regionPacks) {
+  # Use the current host's loader, never an executable from the archive.
+  . (Join-Path $PSScriptRoot 'catalog-utils.ps1')
+  $catalogIds = @((Get-TerraSysExpandedCatalog -Root $payload).datasets.id)
+  foreach ($pack in $info.regionPacks) {
+    if ($pack.id -cnotin $catalogIds) { throw "Refreshed catalog cannot resolve archived map: $($pack.id)" }
+  }
+}
 if ([IO.Path]::GetDirectoryName($stage) -ne $offlineRoot -or [IO.Path]::GetDirectoryName($previous) -ne $offlineRoot) {
   throw 'Unsafe refresh publication path.'
 }

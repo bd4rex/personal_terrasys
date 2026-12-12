@@ -25,26 +25,23 @@ function Set-ContainerReadableFile {
 
 New-Item -ItemType Directory -Force -Path $directory | Out-Null
 if (Test-Path -LiteralPath $target -PathType Leaf) {
-  $currentHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $target).Hash.ToLowerInvariant()
-  if ($currentHash -eq $ExpectedSha256.ToLowerInvariant()) {
-    $readablePaths = @($target)
-    if (Test-Path -LiteralPath $manifestPath -PathType Leaf) { $readablePaths += $manifestPath }
-    Set-ContainerReadableFile $readablePaths
-    Write-Host "Encyclopedia archive is already verified: $target"
-    exit 0
+  $actualHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $target).Hash.ToLowerInvariant()
+  if ($actualHash -ne $ExpectedSha256.ToLowerInvariant()) {
+    throw "Existing encyclopedia archive has an unexpected SHA256: $target"
   }
-  throw "Existing encyclopedia archive has an unexpected SHA256: $target"
+  # Recreate a missing or stale declaration from verified local data, even offline.
+  Write-Host "Encyclopedia archive is already verified: $target"
 }
-
-Write-Host "Downloading $fileName with resume support..."
-curl.exe --fail --location --retry 8 --retry-delay 5 --continue-at - --output $staged $Url
-if ($LASTEXITCODE -ne 0) { throw "Downloading the encyclopedia archive failed with exit code $LASTEXITCODE." }
-
-$actualHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $staged).Hash.ToLowerInvariant()
-if ($actualHash -ne $ExpectedSha256.ToLowerInvariant()) {
-  throw "Encyclopedia SHA256 mismatch. Expected $ExpectedSha256, received $actualHash."
+else {
+  Write-Host "Downloading $fileName with resume support..."
+  curl.exe --fail --location --retry 8 --retry-delay 5 --continue-at - --output $staged $Url
+  if ($LASTEXITCODE -ne 0) { throw "Downloading the encyclopedia archive failed with exit code $LASTEXITCODE." }
+  $actualHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $staged).Hash.ToLowerInvariant()
+  if ($actualHash -ne $ExpectedSha256.ToLowerInvariant()) {
+    throw "Encyclopedia SHA256 mismatch. Expected $ExpectedSha256, received $actualHash."
+  }
+  Move-Item -LiteralPath $staged -Destination $target -Force
 }
-Move-Item -LiteralPath $staged -Destination $target -Force
 $manifest = [ordered]@{
   schemaVersion = 1
   generatedAt = (Get-Date).ToUniversalTime().ToString('o')

@@ -15,7 +15,7 @@ $guardPath = Join-Path $root 'data/restore-recovery/active.json'
 $journal = Join-Path $maintenance 'shared-index-switch.json'
 $statePath = Join-Path $maintenance 'shared-index-state.json'
 $events = [Collections.Generic.List[string]]::new()
-$fixtureContext = @{mode=''}
+$fixtureContext = @{mode='';routing=$active;volume='old-volume'}
 $fixtureContext.stamp = '20261212-010101'
 function Assert-Index([bool]$Result, [string]$Message) { if (-not $Result) { throw $Message } }
 function Expect-IndexFailure([scriptblock]$Action, [string]$Message) {
@@ -38,15 +38,21 @@ function docker {
     'stop' {return}
     'rm' {return}
     'compose' {
-      if ($fixtureContext.mode -eq 'activation') { $fixtureContext.mode=''; $global:LASTEXITCODE=1 }
+      if ($fixtureContext.mode -eq 'activation') { $fixtureContext.mode=''; $global:LASTEXITCODE=1; return }
+      if ($args -contains 'valhalla' -and $fixtureContext.mode -ne 'wrong-mount') {
+        foreach ($line in Get-Content -LiteralPath $envFile) {
+          if ($line -match '^VALHALLA_DATA_PATH=(.+)$') { $fixtureContext.routing=$Matches[1] }
+          if ($line -match '^NOMINATIM_VOLUME_NAME=(.+)$') { $fixtureContext.volume=$Matches[1] }
+        }
+      }
       return
     }
     'inspect' {
       if ($args -contains '--format') { if ($args[2] -match 'Health') {return 'running|healthy'}; return 'running' }
       if ($args[1] -eq 'terrasys-valhalla') {
-        return (@{Mounts=@(@{Destination='/custom_files';Source=$active})} | ConvertTo-Json -Depth 4)
+        return (@{Mounts=@(@{Destination='/custom_files';Source=$fixtureContext.routing})} | ConvertTo-Json -Depth 4)
       }
-      return '{"Mounts":[{"Destination":"/var/lib/postgresql/16/main","Name":"old-volume"}]}'
+      return (@{Mounts=@(@{Destination='/var/lib/postgresql/16/main';Name=$fixtureContext.volume})} | ConvertTo-Json -Depth 4)
     }
     'run' {
       if ($args -contains 'sh') {
@@ -68,6 +74,7 @@ function docker {
       return
     }
     'volume' {
+      if ($args[1] -eq 'ls') { return }
       if ($args[1] -eq 'create') {
         $labels = @{}
         foreach ($arg in $args) {
@@ -98,7 +105,8 @@ try {
   'function Get-TerraSysExpandedCatalog { param($Root) return @{datasets=@(@{id="gf-us--alaska";bounds=@(-180,49.8089,180,72.98845);sourceProfile=@{mode="direct"}})} }' |
     Set-Content -LiteralPath (Join-Path $scripts 'catalog-utils.ps1')
   'if ($fixtureContext.mode -eq "sync") {throw "Simulated elevation failure"}' | Set-Content -LiteralPath (Join-Path $scripts 'sync-elevation.ps1')
-  'param($KeepPrevious,[switch]$ConfirmPrune)' | Set-Content -LiteralPath (Join-Path $scripts 'prune-shared-index-versions.ps1')
+  $prune = Join-Path $scripts 'prune-shared-index-versions.ps1'
+  Copy-Item -LiteralPath (Join-Path $repo 'scripts/prune-shared-index-versions.ps1') -Destination $prune
   $envFile=Join-Path $root 'services/.env'
   'NOMINATIM_PASSWORD=fixture-only' | Set-Content -LiteralPath $envFile
   . (Join-Path $scripts 'shared-index-support.ps1')
@@ -157,11 +165,33 @@ try {
   Set-TerraSysPublishedCore $root $record
   Repair-TerraSysIndexSwitch $root
   Assert-Index ((Get-FileHash $published).Hash -eq $oldHash -and (Get-FileHash $publicManifest).Hash -eq $oldManifest) 'Interrupted source recovery failed'
+  $fixtureContext.mode='wrong-mount'
+  Expect-IndexFailure $resume 'do not mount'
+  Assert-Index (-not (Test-Path -LiteralPath $statePath)) 'Published an index with mismatched mounts'
+  $fixtureContext.mode=''
+  $expired = Join-Path $root 'products/routing/versions/20230101-000000'
+  New-Item -ItemType Directory -Path $expired -Force | Out-Null
   & $resume
   $result=Get-Content -Raw -LiteralPath $statePath | ConvertFrom-Json
   Assert-Index ($result.sourceSha256 -eq (Get-FileHash $published).Hash -and
     $result.sourceSha256 -eq (Get-FileHash (Join-Path $result.active.valhallaPath 'terrasys-core-latest.osm.pbf')).Hash -and
     $result.probes[0].lon -lt -130 -and $result.probes[0].lat -gt 50) 'Published wrong version or Greenwich longitude for Alaska'
+  Assert-Index (-not (Test-Path -LiteralPath $expired)) 'Automatic cleanup did not remove the expired managed version'
+  $current = $result.active.valhallaPath
+  New-Item -ItemType Directory -Path $expired -Force | Out-Null
+  $fixtureContext.routing=$expired
+  Expect-IndexFailure { & $prune -ConfirmPrune } 'disagree'
+  $fixtureContext.routing=$current
+  Set-TerraSysIndexPointers $envFile $fixtureContext.volume $expired
+  Expect-IndexFailure { & $prune -ConfirmPrune } 'disagree'
+  Assert-Index ((Test-Path -LiteralPath $current) -and (Test-Path -LiteralPath $expired)) 'Deleted a version while pointers disagreed'
+  Set-TerraSysIndexPointers $envFile $fixtureContext.volume $current
+  if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
+    $fixtureContext.routing='/run/desktop/mnt/host/' + $current.Substring(0,1).ToLowerInvariant() + $current.Substring(2).Replace('\','/')
+  }
+  & $prune -ConfirmPrune | Out-Null
+  Assert-Index ((Test-Path -LiteralPath (Join-Path $current 'valhalla_tiles.tar')) -and
+    (Test-Path -LiteralPath $active) -and -not (Test-Path -LiteralPath $expired)) 'Cleanup removed a live or previous version'
   Write-Host 'Shared source isolation, identity, resume, rollback and regional probe tests passed.'
 }
 finally {
