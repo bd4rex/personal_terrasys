@@ -4,11 +4,17 @@
 
 这套测试把项目迭代中反复出现的回归点固化为统一入口。机器可读目录在 [`test-cases.json`](test-cases.json)，自动化入口是 [`run-suite.ps1`](run-suite.ps1)。
 
+## 可靠性检查
+
+`static` 包含 `index-reliability.ps1`、`map-boundaries.ps1`、`restore-boundaries.ps1` 和 `drill-validation.ps1`。这些用例用临时文件、模拟容器和故障注入测试维护及恢复脚本。运行 `recovery` 还需要真实归档和隔离的 Docker 引擎。Windows CI 会用 Windows PowerShell 5.1 和 PowerShell 7 分别执行恢复相关测试。
+
+基础版和高级版恢复用例都会执行实际健康检查脚本，模拟 Docker 和 HTTP 响应。`test_map_consistency.py` 检查并发启停与渲染覆盖范围。独立 PostGIS 测试还会验证集合更新冲突和跨日期变更线的轨迹搜索。
+
 ## 执行层级
 
 | Profile | 适用时机 | 内容 | 典型耗时与依赖 |
 | --- | --- | --- | --- |
-| `static` | 每次提交、GitHub PR | 仓库契约，以及 MCP、API 事务、前端异步、缓存、离线包和恢复故障回归 | 通常一分钟内；Python 测试依赖、Node.js 和 PowerShell 7；无需运行服务 |
+| `static` | 每次提交、GitHub PR | 仓库契约，以及 MCP、API 事务、前端异步、缓存、离线包和恢复故障回归 | 通常 1–3 分钟，需要 Python 测试依赖、Node.js 和 PowerShell 7，无需运行服务 |
 | `browser` | 界面、地图或资源页改动 | `static`、健康检查、主界面、资源页、全球地图、性能回归 | 需要正在运行的八服务栈和 Docker |
 | `full` | API、资源生命周期、数据模型或发布前 | `browser` 加 API/个人数据完整生命周期 | 会创建临时个人记录和媒体，脚本在 `finally` 中清理 |
 | `recovery` | 备份、恢复、镜像或迁移改动 | `full` 加最新恢复包的隔离断网恢复演练 | 成本最高；需要已生成的完整离线包 |

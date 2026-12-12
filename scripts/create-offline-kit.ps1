@@ -11,6 +11,7 @@ $root = Split-Path -Parent $PSScriptRoot
 . (Join-Path $PSScriptRoot "catalog-utils.ps1")
 . (Join-Path $PSScriptRoot "offline-kit-support.ps1")
 . (Join-Path $PSScriptRoot "offline-map-snapshot.ps1")
+. (Join-Path $PSScriptRoot 'index-probes.ps1')
 if (-not $OutputRoot) { $OutputRoot = Join-Path $root "offline-kit" }
 $timestamp = Get-Date -Format "yyyyMMdd-HHmmss"
 $target = Join-Path ([IO.Path]::GetFullPath($OutputRoot)) $timestamp
@@ -77,7 +78,7 @@ foreach ($relative in @(
 )) {
   Copy-PayloadFile (Join-Path $root $relative) $relative
 }
-$catalog = Get-TerraSysExpandedCatalog -Root $root
+$catalog = Get-TerraSysExpandedCatalog -Root $payload
 $includedPacks = @()
 $skippedPackCount = 0
 foreach ($dataset in @($catalog.datasets)) {
@@ -115,7 +116,7 @@ if ($advancedIncluded) {
     $valhallaInspect = docker inspect terrasys-valhalla 2>$null | ConvertFrom-Json
     if ($LASTEXITCODE -eq 0 -and @($valhallaInspect).Count -gt 0) {
       $activeMount = $valhallaInspect[0].Mounts | Where-Object { $_.Destination -eq "/custom_files" } | Select-Object -First 1
-      if ($activeMount.Source) { $activeRouting = [string]$activeMount.Source }
+      if ($activeMount.Source) { $activeRouting = Resolve-TerraSysDockerHostPath $activeMount.Source }
     }
   }
   foreach ($name in @(
@@ -133,16 +134,17 @@ if ($advancedIncluded -and $IncludeNominatimIndex) {
     throw 'Shared index validation is missing. Validate or rebuild the indexes before making an advanced snapshot.'
   }
   $validationDigest = (Get-FileHash -LiteralPath $validationPath).Hash
-  $validation = Get-Content -Raw -LiteralPath $validationPath | ConvertFrom-Json
-  $core = Get-Content -Raw -LiteralPath (Join-Path $payload 'raw/osm/china/terrasys-core.manifest.json') | ConvertFrom-Json
+  $validation = Get-Content -Encoding UTF8 -Raw -LiteralPath $validationPath | ConvertFrom-Json
+  $core = Get-Content -Encoding UTF8 -Raw -LiteralPath (Join-Path $payload 'raw/osm/china/terrasys-core.manifest.json') | ConvertFrom-Json
   if ($validation.status -ne 'active' -or $validation.strategy -ne 'blue-green' -or -not $validation.lastBuildMapAvailable -or
       -not $validation.sourceSha256 -or $validation.sourceSha256 -ne $core.product.sha256 -or
-      -not $validation.active.valhallaPath -or [IO.Path]::GetFullPath($validation.active.valhallaPath) -ne [IO.Path]::GetFullPath($activeRouting)) {
+      -not $validation.active.valhallaPath -or -not (Test-TerraSysDockerHostPath $validation.active.valhallaPath $activeRouting)) {
     throw 'Active shared indexes do not match the packaged source. Rebuild shared indexes before archiving.'
   }
 }
 
 $images = @(Get-TerraSysOfflineKitImages -Root $root)
+$archiveImage = Get-TerraSysToolImage -Root $root -Name postgis
 
 $nominatimIndexIncluded = $false
 $nominatimArchiveName = "nominatim-data.tar.gz"
@@ -155,8 +157,19 @@ if ($advancedIncluded -and $IncludeNominatimIndex) {
     Select-Object -First 1 -ExpandProperty Name)
   if (-not $nominatimVolume) { throw "Nominatim data volume could not be identified." }
   if ($nominatimVolume -ne $validation.active.nominatimVolume) { throw 'Active Nominatim volume differs from the validated index.' }
+  $previousProbes = @($validation.probes | Where-Object { $_ })
+  $enabledPacks = @($includedPacks.id)
+  $archivedState = Join-Path $payload 'data/maintenance/map-pack-state.json'
+  if (Test-Path -LiteralPath $archivedState) {
+    $disabled = @((Get-Content -Encoding UTF8 -Raw -LiteralPath $archivedState | ConvertFrom-Json).disabledPackIds)
+    $enabledPacks = @($enabledPacks | Where-Object { $_ -notin $disabled })
+  }
+  $probeInputs = @($core.inputs | Where-Object { $_.id -in $enabledPacks })
+  $regions = @(Get-TerraSysIndexProbes $payload $probeInputs $previousProbes)
+  $checkedProbes = @(Test-TerraSysRouteProbes terrasys-valhalla $regions)
+  Assert-TerraSysReverseProbes terrasys-nominatim $checkedProbes
   Write-Host "Creating a consistent Nominatim volume snapshot..."
-  Export-TerraSysDatabaseVolume terrasys-nominatim $nominatimVolume $dockerDirectory $nominatimArchiveName
+  Export-TerraSysDatabaseVolume terrasys-nominatim $nominatimVolume $dockerDirectory $nominatimArchiveName -Image $archiveImage
   if ($validationDigest -ne (Get-FileHash -LiteralPath $validationPath).Hash -or
       (Test-Path -LiteralPath (Join-Path $root 'data/maintenance/shared-index-switch.json'))) {
     throw 'Shared index promotion overlapped the snapshot.'
@@ -165,6 +178,7 @@ if ($advancedIncluded -and $IncludeNominatimIndex) {
   Write-TerraSysMapJournal (Join-Path $payload 'shared-index-snapshot.json') @{
     schemaVersion = 1
     sourceSha256 = $validation.sourceSha256
+    probes = $checkedProbes
     archiveSha256 = (Get-FileHash -LiteralPath (Join-Path $dockerDirectory $nominatimArchiveName)).Hash
     routingSha256 = (Get-FileHash -LiteralPath (Join-Path $payload 'products/routing/valhalla/valhalla_tiles.tar')).Hash
   }
@@ -175,25 +189,36 @@ $osmCartoIncluded = $false
 $osmCartoArchiveName = "osm-carto-data.tar.gz"
 $osmCartoManifest = Join-Path $root "products\osm-carto\osm-carto.manifest.json"
 if ($IncludeOsmCartoIndex -and (Test-Path -LiteralPath $osmCartoManifest -PathType Leaf)) {
+  $cartoSwitch = Join-Path $root 'data/maintenance/osm-carto-switch.json'
+  if (Test-Path -LiteralPath $cartoSwitch) { throw 'Carto activation must finish before creating the offline snapshot.' }
   $cartoInspect = (docker inspect terrasys-osm-carto | ConvertFrom-Json)[0]
   Assert-NativeSuccess "Inspecting the OSM Carto renderer"
   $cartoVolume = [string]($cartoInspect.Mounts |
     Where-Object { $_.Destination.TrimEnd('/') -eq "/data/database" } |
     Select-Object -First 1 -ExpandProperty Name)
   if (-not $cartoVolume) { throw "OSM Carto database volume could not be identified." }
-  $cartoMetadata = Get-Content -Raw -LiteralPath (Join-Path $payload "products/osm-carto/osm-carto.manifest.json") | ConvertFrom-Json
+  $cartoMetadata = Get-Content -Encoding UTF8 -Raw -LiteralPath (Join-Path $payload "products/osm-carto/osm-carto.manifest.json") | ConvertFrom-Json
   if ($cartoMetadata.storage.databaseVolume -and $cartoMetadata.storage.databaseVolume -ne $cartoVolume) { throw "Active Carto volume does not match its manifest." }
   Write-Host "Creating a consistent OSM Carto database snapshot..."
-  Export-TerraSysDatabaseVolume terrasys-osm-carto $cartoVolume $dockerDirectory $osmCartoArchiveName
+  Export-TerraSysDatabaseVolume terrasys-osm-carto $cartoVolume $dockerDirectory $osmCartoArchiveName -Image $archiveImage
+  $afterCarto = (docker inspect terrasys-osm-carto | ConvertFrom-Json)[0]
+  Assert-NativeSuccess 'Checking Carto snapshot identity'
+  $afterMount = @($afterCarto.Mounts | Where-Object { $_.Destination.TrimEnd('/') -eq '/data/database' })
+  if ($afterMount.Count -ne 1 -or $afterMount[0].Name -ne $cartoVolume -or (Test-Path -LiteralPath $cartoSwitch) -or
+      (Get-FileHash -LiteralPath $osmCartoManifest).Hash -ne (Get-FileHash -LiteralPath (Join-Path $payload 'products/osm-carto/osm-carto.manifest.json')).Hash) {
+    throw 'Carto activation overlapped the snapshot.'
+  }
   $osmCartoIncluded = $true
 }
 
 $imageIds = $null
 if (-not $SkipDockerImages) {
   if (-not (Get-Command docker -ErrorAction SilentlyContinue)) { throw "Docker is required to export offline images." }
-  $imageIds = Get-TerraSysOfflineImageIds -Images $images
+  $imageIds = Get-TerraSysOfflineImageIds -Root $root -Images $images
   Write-Host "Exporting Docker runtime, build, and verification images..."
-  docker save --output (Join-Path $dockerDirectory "terrasys-images.tar") $images
+  # Save precisely the inspected versions, even when Docker lost the original repository digests.
+  $saveIds = @($imageIds.Values | Select-Object -Unique)
+  docker save --output (Join-Path $dockerDirectory "terrasys-images.tar") @saveIds
   Assert-NativeSuccess "Exporting Docker images"
 }
 

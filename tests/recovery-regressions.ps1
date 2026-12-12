@@ -24,12 +24,13 @@ function docker {
       return
     }
     'inspect' {
-      if ($args[-1] -eq 'nom') { return 'new-volume' }
-      if ($args[-1] -eq 'route') { return $routingDirectory }
+      if ($args[-1] -eq 'nom') { return '[{"Mounts":[{"Destination":"/var/lib/postgresql/16/main","Name":"new-volume"}]}]' }
+      if ($args[-1] -eq 'route') { return (@{Mounts=@(@{Destination='/custom_files';Source=$routeMount})} | ConvertTo-Json -Depth 5) }
       if ($script:running) { return '{"Status":"running","Running":true,"Health":{"Status":"healthy"}}' }
       return '{"Status":"exited","Running":false,"ExitCode":0,"FinishedAt":"stable"}'
     }
     'exec' {
+      if ($args -contains 'sha256sum') { if ($mode -eq 'wrong-digest') {return 'bad'}; return "$digest  /custom_files/terrasys-core-latest.osm.pbf" }
       if ($args[-1] -match '/reverse') { return '{"display_name":"local"}' }
       if ($args[-1] -match '/route') {
         if ($mode -eq 'broken-route') { return '{}' }
@@ -147,7 +148,20 @@ try {
   $digest = (Get-FileHash (Join-Path $core 'terrasys-core-latest.osm.pbf')).Hash
   Write-JsonFile (Join-Path $core 'terrasys-core.manifest.json') @{product=@{sha256=$digest};inputs=@(@{id='demo';sha256='demo-hash'})}
   Remove-Item -LiteralPath $statePath -Force
+  New-Item -ItemType Directory -Force -Path (Join-Path $root 'products/weather') | Out-Null
+  Write-JsonFile (Join-Path $root 'products/weather/latest.geojson') @{
+    features=@(@{geometry=@{type='Point';coordinates=@(118.23,32.45)};properties=@{regionId='demo';name='Town'}})
+  }
   $register = { Register-TerraSysSharedIndexes $root $maintenanceRoot $routingDirectory nom route new-volume -Attempts 1 }
+  $routeMount=Join-Path $root 'unrelated'
+  Expect-Rejection $register 'Unexpected Valhalla routing mount'
+  $routeMount = $routingDirectory
+  if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
+    Expect-Rejection { Resolve-TerraSysDockerHostPath '/unresolvable/path' } 'Unrecognized Docker host path'
+    $routeMount='/run/desktop/mnt/host/' + $routingDirectory.Substring(0,1).ToLowerInvariant() + $routingDirectory.Substring(2).Replace('\','/')
+    $mode='wrong-digest'
+    Expect-Rejection $register 'different PBF'
+  }
   $mode = 'broken-route'
   Expect-Rejection $register 'Route probe failed'
   Assert-Recovery (-not (Test-Path -LiteralPath $statePath)) 'Published invalid indexes'

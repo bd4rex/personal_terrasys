@@ -25,6 +25,7 @@ $valid = @($directories | Where-Object {
     $verification = Get-Content -Raw -LiteralPath $verificationPath | ConvertFrom-Json
     if ($verification.status -ne "verified" -or
         $verification.manifestSha256 -ne (Get-FileHash -Algorithm SHA256 -LiteralPath $manifestPath).Hash.ToLowerInvariant()) { return $false }
+    if (-not $verification.PSObject.Properties['schemaVersion'] -or $verification.schemaVersion -ne 3) { return $false }
     if (-not $verification.PSObject.Properties['rebuildReady']) { return $false }
     # Unclassified historical receipts cannot authorize deletion or replacement.
     if (-not $verification.PSObject.Properties['capabilities'] -or -not $verification.capabilities) { return $false }

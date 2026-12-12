@@ -12,16 +12,55 @@ $root = Split-Path -Parent $PSScriptRoot
 $contextArgs = @()
 if ($RecoveryContext) { $contextArgs = @('--context', $RecoveryContext) }
 . (Join-Path $PSScriptRoot 'recovery-images.ps1')
-if (-not $KitDirectory) {
-  $KitDirectory = Get-ChildItem -LiteralPath (Join-Path $root "offline-kit") -Directory -ErrorAction SilentlyContinue |
-    Where-Object {
-      $receiptPath = Join-Path $_.FullName 'verification.json'
-      if ($_.Name.StartsWith('.') -or -not (Test-Path -LiteralPath $receiptPath -PathType Leaf)) { return $false }
-      $receipt = Get-Content -Raw -LiteralPath $receiptPath | ConvertFrom-Json
-      $receipt.status -eq 'verified' -and ($DataOnly -or $receipt.rebuildReady)
-    } | Sort-Object Name -Descending | Select-Object -First 1 -ExpandProperty FullName
+
+function Find-RecoveryKit([string]$Directory, [switch]$DataOnly) {
+  foreach ($candidate in Get-ChildItem -LiteralPath $Directory -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending) {
+    if ($candidate.Name.StartsWith('.') -or $candidate.Name.EndsWith('.failed')) { continue }
+    try {
+      $receipt = Get-Content -Raw -LiteralPath (Join-Path $candidate.FullName 'verification.json') | ConvertFrom-Json
+      if ($receipt.schemaVersion -ne 3 -or $receipt.status -ne 'verified' -or -not $receipt.projectComplete) { continue }
+      if (-not $DataOnly -and (-not $receipt.rebuildReady -or $receipt.capabilities -notcontains 'rebuild-ready')) { continue }
+      $manifest = Join-Path $candidate.FullName 'manifest.json'
+      if ($receipt.manifestSha256 -ne (Get-FileHash -LiteralPath $manifest -Algorithm SHA256).Hash) { continue }
+      $info = Get-Content -Raw -LiteralPath (Join-Path $candidate.FullName 'kit-info.json') | ConvertFrom-Json
+      if ($info.advancedCapabilities -and (-not $info.nominatimIndexIncluded -or (-not $DataOnly -and -not $receipt.advancedReady))) { continue }
+      return $candidate.FullName
+    } catch { continue }
+  }
 }
-if (-not $KitDirectory) { throw "No offline kit was found. Run create-offline-kit.cmd first." }
+
+function Assert-RecoveryCounts([string]$BackupPath, [object]$Counts) {
+  $path = Join-Path $BackupPath 'counts.json'
+  if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return }
+  $snapshot = Get-Content -Raw -LiteralPath $path | ConvertFrom-Json
+  foreach ($key in @('places', 'tracks', 'media', 'collections', 'referencePlaces')) {
+    if (($snapshot.$key -isnot [int] -and $snapshot.$key -isnot [int64]) -or $snapshot.$key -ne $Counts.$key) {
+      throw "Restored $key count differs from the backup snapshot."
+    }
+  }
+}
+
+function Get-DrillTileUrl([object]$Point) {
+  $latitude = [math]::Max(-85.05112878, [math]::Min(85.05112878, [double]$Point.lat))
+  $rad = $latitude * [math]::PI / 180
+  $x = [math]::Min(255, [math]::Floor(([double]$Point.lon + 180) / 360 * 256))
+  $y = [math]::Min(255, [math]::Max(0, [math]::Floor((1 - [math]::Log([math]::Tan($rad) + 1 / [math]::Cos($rad)) / [math]::PI) * 128)))
+  return "http://osm-carto/tile/8/$x/$y.png"
+}
+
+function Assert-DrillOverlay([object]$Response, [string]$ManifestPath, [string]$Field) {
+  $manifest = Get-Content -Raw -Encoding UTF8 -LiteralPath $ManifestPath | ConvertFrom-Json
+  if ($Response.type -ne 'FeatureCollection' -or $Response.features -isnot [array] -or
+      $Response.properties.status -eq 'not-installed' -or $null -eq $manifest.$Field -or
+      $Response.features.Count -ne [int64]$manifest.$Field) {
+    throw "Recovered overlay does not match its archive: $ManifestPath"
+  }
+}
+
+if (-not $KitDirectory) {
+  $KitDirectory = Find-RecoveryKit -Directory (Join-Path $root 'offline-kit') -DataOnly:$DataOnly
+}
+if (-not $KitDirectory) { throw 'No eligible kit with a current verification receipt. Reverify or create an offline kit first.' }
 
 $kit = (Resolve-Path -LiteralPath $KitDirectory).Path.TrimEnd('\')
 $payload = Join-Path $kit "payload\TerraSys"
@@ -65,6 +104,7 @@ $report = [ordered]@{
   archiveLoaded = $false
   imageIds = $null
   runningImagesVerified = $false
+  buildToolsVerified = $false
   startedAt = (Get-Date).ToUniversalTime().ToString("o")
   kit = $kit
   kitId = $kitInfo.id
@@ -84,8 +124,9 @@ function Assert-NativeSuccess([string]$Operation) {
 }
 
 function Get-ApiJson([string]$Container, [string]$Url, [string]$Operation) {
-  $code = "import json,urllib.request; print(json.dumps(json.load(urllib.request.urlopen('$Url', timeout=45))))"
-  $raw = docker @contextArgs exec $Container python -c $code
+  # Windows PowerShell can leave apostrophes intact in encoded locality names.
+  $code = "import json,sys,urllib.request; print(json.dumps(json.load(urllib.request.urlopen(sys.argv[1], timeout=45))))"
+  $raw = docker @contextArgs exec $Container python -c $code $Url
   Assert-NativeSuccess $Operation
   return (($raw -join "`n") | ConvertFrom-Json)
 }
@@ -98,11 +139,35 @@ function Post-ApiJson([string]$Container, [string]$Url, [string]$Json, [string]$
   return (($raw -join "`n") | ConvertFrom-Json)
 }
 
+function Get-DrillAddress([string]$Container, [object]$Point) {
+  $base = 'http://127.0.0.1:8000'
+  $reverse = Get-ApiJson $Container "$base/reverse?longitude=$($Point.lon)&latitude=$($Point.lat)" 'Checking reverse geocoding'
+  if (-not $reverse.name) { throw 'Recovered reverse geocoder returned no name.' }
+  # A reverse response can name a building that is not individually searchable.
+  $address = $reverse.details.address
+  $names = @($reverse.name, $Point.name, $address.city, $address.town, $address.village, $address.road, $reverse.subtitle) |
+    Where-Object { $_ -and $_.Trim() -and $_.Length -le 200 } | Select-Object -Unique
+  foreach ($name in $names) {
+    $encoded = [uri]::EscapeDataString($name)
+    $geocode = Get-ApiJson $Container "$base/geocode?q=$encoded&limit=5" 'Checking restored geocoder'
+    if ($geocode.results -is [array] -and $geocode.results.Count -gt 0) {
+      return @{ query = $encoded; results = $geocode.results }
+    }
+  }
+  throw "Recovered geocoder returned no result for region $($Point.id)."
+}
+
 try {
   $images = Initialize-TerraSysRecoveryImages -Kit $kit -Info $kitInfo -Verification $verification -ContextArgs $contextArgs -DataOnly:$DataOnly
   if (-not $DataOnly) {
     $report.archiveLoaded = $true
     $report.imageIds = $images
+    # Runtime containers do not exercise these two build dependencies.
+    docker @contextArgs run --rm --pull=never --network none $images.osmium --version | Out-Null
+    Assert-NativeSuccess 'Starting the archived Osmium tool'
+    docker @contextArgs run --rm --pull=never --network none --entrypoint java $images.planetiler -version *> $null
+    Assert-NativeSuccess 'Starting the archived Planetiler Java runtime'
+    $report.buildToolsVerified = $true
   }
   New-Item -ItemType Directory -Force -Path $media, $exports, $terrain, $maintenance | Out-Null
   $preferences = Join-Path $payload 'data/maintenance/map-pack-state.json'
@@ -158,7 +223,7 @@ try {
   $countText = ((docker @contextArgs exec $postgres psql -U gis -d terrasys -At -F '|' -c $countSql) -join "").Trim()
   Assert-NativeSuccess "Counting restored records"
   $values = $countText.Split('|')
-  if ($values.Count -ne 6) { throw "Restored count query returned an unexpected result: $countText" }
+  if ($countText -notmatch '^\d+(\|\d+){5}$') { throw "Restored count query returned an unexpected result: $countText" }
   $report.counts = [ordered]@{
     places = [int64]$values[0]
     tracks = [int64]$values[1]
@@ -167,9 +232,7 @@ try {
     collections = [int64]$values[4]
     migrations = [int64]$values[5]
   }
-  if ($report.counts.collections -lt 3 -or $report.counts.referencePlaces -lt 1) {
-    throw "Restored database is missing collections or reference search data."
-  }
+  Assert-RecoveryCounts -BackupPath $backup.FullName -Counts $report.counts
 
   $advancedReady = $false
   if ($kitInfo.advancedCapabilities) {
@@ -220,9 +283,9 @@ try {
     Assert-NativeSuccess "Starting isolated Valhalla"
 
     $encyclopediaRoot = Join-Path $payload "products\encyclopedia"
-    $wikipediaFile = Get-ChildItem -LiteralPath $encyclopediaRoot -Filter "wikipedia_zh_all_*.zim" -File | Select-Object -First 1
-    $wikivoyageFile = Get-ChildItem -LiteralPath $encyclopediaRoot -Filter "wikivoyage_zh_all_*.zim" -File | Select-Object -First 1
-    if (-not $wikipediaFile -or -not $wikivoyageFile) { throw "Recovered Kiwix archives are incomplete." }
+    $wikipediaFile = Get-Item -LiteralPath (Join-Path $encyclopediaRoot 'wikipedia_zh_all_mini_2026-05.zim')
+    $wikivoyageFile = Get-Item -LiteralPath (Join-Path $encyclopediaRoot 'wikivoyage_zh_all_maxi_2026-06.zim')
+    if ($wikipediaFile.Length -lt 1 -or $wikivoyageFile.Length -lt 1) { throw "Recovered Kiwix archives are incomplete." }
     docker @contextArgs run --pull=never -d --name $kiwix --network $network --network-alias kiwix `
       -e "PORT=8080" -v "${encyclopediaRoot}:/data:ro" `
       $images.kiwix `
@@ -246,6 +309,9 @@ try {
     if (-not $advancedReady) { throw "One or more isolated advanced services did not become ready." }
     Register-TerraSysSharedIndexes -Root $payload -Maintenance $maintenance -Routing $routingWork `
       -Nominatim $nominatim -Valhalla $valhalla -Volume $nominatimVolume -ContextArgs $contextArgs
+    $registered = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $maintenance 'shared-index-state.json') | ConvertFrom-Json
+    $sample = $registered.probes | Select-Object -First 1
+    if (-not $sample -or $sample.id -notin @($kitInfo.regionPacks.id)) { throw 'No verified regional route probe available.' }
   }
 
   $catalogPath = Join-Path $payload "web\config\map-catalog.json"
@@ -315,7 +381,8 @@ try {
 
   $cartoReady = $false
   if ($kitInfo.advancedCapabilities -and $kitInfo.osmCartoIncluded) {
-    $probe = "import urllib.request; from PIL import Image; from io import BytesIO; im=Image.open(BytesIO(urllib.request.urlopen('http://osm-carto/tile/8/212/103.png',timeout=30).read())); im.load(); assert im.format=='PNG' and im.size==(256,256)"
+    $tileUrl = Get-DrillTileUrl $sample
+    $probe = "import urllib.request; from PIL import Image; from io import BytesIO; im=Image.open(BytesIO(urllib.request.urlopen('$tileUrl',timeout=30).read())); im.load(); assert im.format=='PNG' and im.size==(256,256)"
     for ($attempt = 0; $attempt -lt 30; $attempt++) {
       docker @contextArgs exec $api python -c $probe *> $null
       if ($LASTEXITCODE -eq 0) { $cartoReady = $true; break }
@@ -336,13 +403,15 @@ try {
   if ($resources.cache.state -eq 'building') { throw 'Recovery inventory did not finish building.' }
   $weather = Get-ApiJson $api "http://127.0.0.1:8000/weather" "Checking isolated weather snapshot"
   $nauticalData = Get-ApiJson $api "http://127.0.0.1:8000/nautical" "Checking isolated nautical reference"
-  $installedPacks = @($packStatus.packs | Where-Object { $_.installed -and $_.sizeMatches })
-  if ($installedPacks.Count -lt 2) { throw "Recovery kit contains fewer than two valid region packs." }
-  $search = Get-ApiJson $api "http://127.0.0.1:8000/search?q=%E5%8D%97%E4%BA%AC&limit=5" "Checking restored search"
+  Assert-DrillOverlay $weather (Join-Path $weatherResources 'weather.manifest.json') 'locations'
+  Assert-DrillOverlay $nauticalData (Join-Path $nauticalResources 'nautical.manifest.json') 'features'
+  $installedPacks = @($packStatus.packs | Where-Object { $_.installed })
+  Assert-RecoveryPacks -Expected $kitInfo.regionPacks -Actual $installedPacks
   $capabilities = $null
   $geocode = $null
   $elevation = $null
   $route = $null
+  $searchQuery = $null
   if ($kitInfo.advancedCapabilities) {
     $capabilities = Get-ApiJson $api "http://127.0.0.1:8000/capabilities" "Checking isolated advanced capabilities"
     foreach ($service in @("geocoder", "routing", "elevation", "encyclopedia")) {
@@ -350,7 +419,7 @@ try {
     }
     for ($attempt = 0; $attempt -lt 5; $attempt++) {
       try {
-        $geocode = Get-ApiJson $api "http://127.0.0.1:8000/geocode?q=%E5%8D%97%E4%BA%AC%E5%A4%A7%E5%AD%A6&limit=5" "Checking restored geocoder"
+        $geocode = Get-DrillAddress $api $sample
         break
       }
       catch {
@@ -358,19 +427,37 @@ try {
         Start-Sleep -Seconds 3
       }
     }
-    if (@($geocode.results).Count -lt 1) { throw "Recovered geocoder returned no result." }
-    $elevation = Get-ApiJson $api "http://127.0.0.1:8000/elevation?longitude=118.7969&latitude=32.0603" "Checking restored elevation"
+    $searchQuery = $geocode.query
+    $grid = $verification.ElevationProbe
+    if (-not $grid) { throw 'No usable elevation sample in the archived grids.' }
+    $elevation = Get-ApiJson $api "http://127.0.0.1:8000/elevation?longitude=$($grid.lon)&latitude=$($grid.lat)" "Checking restored elevation"
+    if ($null -eq $elevation.elevation_m) { throw 'Recovered elevation sample is missing.' }
     $routeJson = @{
       costing = "auto"
       locations = @(
-        @{ longitude = 118.7969; latitude = 32.0603; name = "Nanjing" },
-        @{ longitude = 118.9080; latitude = 32.1040; name = "Xianlin" }
+        @{ longitude = $sample.lon; latitude = $sample.lat },
+        @{ longitude = $sample.endLon; latitude = $sample.endLat }
       )
     } | ConvertTo-Json -Depth 5 -Compress
     $route = Post-ApiJson $api "http://127.0.0.1:8000/route" $routeJson "Checking restored routing"
-    if (@($route.geometry.coordinates).Count -lt 20 -or @($route.profile).Count -lt 2) {
+    if (@($route.geometry.coordinates).Count -lt 2 -or @($route.profile).Count -lt 2) {
       throw "Recovered route geometry or elevation profile is incomplete."
     }
+  } elseif ($report.counts.referencePlaces + $report.counts.places + $report.counts.tracks -gt 0) {
+    # Keep the sample independent of the Windows console code page.
+    $sql = "SELECT encode(convert_to(left(trim(term),100),'UTF8'),'base64') FROM (SELECT search_text AS term FROM app.reference_places UNION ALL SELECT name FROM app.places UNION ALL SELECT name FROM app.tracks) AS samples WHERE trim(term) <> '' LIMIT 1"
+    $encodedTerm = docker @contextArgs exec $postgres psql -X -qAt -v ON_ERROR_STOP=1 -U gis -d terrasys -c $sql
+    Assert-NativeSuccess 'Selecting a restored search sample'
+    if ($encodedTerm) {
+      $term = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(($encodedTerm -join '')))
+      $searchQuery = [uri]::EscapeDataString($term.Trim())
+    }
+  }
+  # With an empty private and reference database, verify the response shape only.
+  $query = if ($searchQuery) { $searchQuery } else { 'terrasys' }
+  $search = Get-ApiJson $api "http://127.0.0.1:8000/search?q=$query&limit=5" "Checking restored search"
+  if ($search.results -isnot [array] -or ($searchQuery -and $search.results.Count -eq 0)) {
+    throw 'Recovered search does not match the restored sample.'
   }
   $exportCode = "import json,urllib.request; d=json.load(urllib.request.urlopen('http://127.0.0.1:8000/export/geojson', timeout=15)); print(json.dumps({'type':d.get('type'),'features':len(d.get('features',[]))}))"
   $exportRaw = docker @contextArgs exec $api python -c $exportCode
@@ -461,7 +548,8 @@ try {
   $report.checks = [ordered]@{
     postgis = $health.postgis
     apiStatus = $status.status
-    apiCountsMatch = ([int64]$status.places -eq $report.counts.places -and [int64]$status.reference_places -eq $report.counts.referencePlaces)
+    apiCountsMatch = ($status.places -eq $report.counts.places -and $status.tracks -eq $report.counts.tracks -and
+      $status.media -eq $report.counts.media -and $status.reference_places -eq $report.counts.referencePlaces)
     searchResults = @($search.results).Count
     exportFeatures = [int64]$export.features
     mediaRecords = [int64]$mediaCheck.records
@@ -478,6 +566,7 @@ try {
     nauticalFeatures = @($nauticalData.features).Count
     pmtilesHeaders = $pmtilesHeaders
     advancedServices = if ($kitInfo.advancedCapabilities) { [ordered]@{
+      probePackId = $sample.id
       cartoTile = $cartoReady
       geocoder = [bool]$capabilities.services.geocoder.available
       geocodeResults = @($geocode.results).Count
@@ -489,9 +578,11 @@ try {
     }} else { $null }
     externalRouteBlocked = $true
   }
-  if (-not $report.checks.apiCountsMatch -or $report.checks.searchResults -lt 1 -or $report.checks.exportFeatures -lt 1 -or
-      $report.checks.mapPackCatalog -lt 500 -or $report.checks.updateChecks -lt 8 -or
-      $report.checks.weatherLocations -lt 1 -or $report.checks.nauticalFeatures -lt 1) {
+  if (-not $report.checks.apiCountsMatch -or $export.type -ne 'FeatureCollection' -or
+      $export.features -ne ($report.counts.places + $report.counts.tracks) -or $mediaCheck.records -ne $report.counts.media -or
+      ($report.counts.media -gt 0 -and $report.checks.mediaFirstFileBytesRead -lt 1) -or
+      $report.checks.mapPackCatalog -ne @($packStatus.packs).Count -or $report.checks.updateChecks -lt 8 -or
+      $report.checks.weatherLocations -lt 1) {
     throw "Restored API data checks did not pass."
   }
   if (-not $DataOnly) {

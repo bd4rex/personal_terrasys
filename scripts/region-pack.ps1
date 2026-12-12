@@ -59,31 +59,40 @@ if ($Action -eq "Remove") {
   if (-not $ConfirmRemove) { throw "Removal requires -ConfirmRemove." }
   $productRoot = [IO.Path]::GetFullPath((Join-Path $root "products\tiles\pmtiles"))
   $operationLock = Enter-TerraSysMapLock -ProductRoot $productRoot -PackId $PackId
+  $scopeLease = $null
   try {
-  Restore-TerraSysMapActivation -ProductRoot $productRoot -PackId $PackId
-  $targets = @(
-    Join-Path $productRoot "$PackId.pmtiles"
-    Join-Path $productRoot "$PackId.manifest.json"
-    Join-Path $productRoot "$PackId.previous.pmtiles"
-    Join-Path $productRoot "$PackId.previous.manifest.json"
-    Join-Path $productRoot "$PackId.staged.pmtiles"
-    Join-Path $productRoot "$PackId.staged.manifest.json"
-    Join-Path $productRoot "$PackId.details.staged.pmtiles"
-  )
-  $targets += Get-ChildItem -LiteralPath $productRoot -File -Filter "$PackId.details.*.pmtiles" -ErrorAction SilentlyContinue |
-    ForEach-Object { $_.FullName }
-  $targets += Get-ChildItem -LiteralPath $productRoot -File -ErrorAction SilentlyContinue |
-    Where-Object { $_.Name -like "$PackId.swap-*.pmtiles" -or $_.Name -like "$PackId.swap-*.manifest.json" } |
-    ForEach-Object { $_.FullName }
-  foreach ($target in $targets) {
-    $resolved = [IO.Path]::GetFullPath($target)
-    if (-not $resolved.StartsWith("$productRoot$([IO.Path]::DirectorySeparatorChar)", [StringComparison]::OrdinalIgnoreCase)) {
-      throw "Refusing to remove a path outside the PMTiles product root."
+    $scopeLease = Enter-TerraSysMapScope $root
+    Restore-TerraSysMapActivation -ProductRoot $productRoot -PackId $PackId
+    Assert-TerraSysRemovalScope $root $catalog $PackId
+    $targets = @(
+      Join-Path $productRoot "$PackId.pmtiles"
+      Join-Path $productRoot "$PackId.manifest.json"
+      Join-Path $productRoot "$PackId.previous.pmtiles"
+      Join-Path $productRoot "$PackId.previous.manifest.json"
+      Join-Path $productRoot "$PackId.staged.pmtiles"
+      Join-Path $productRoot "$PackId.staged.manifest.json"
+      Join-Path $productRoot "$PackId.details.staged.pmtiles"
+    )
+    $targets += Get-ChildItem -LiteralPath $productRoot -File -Filter "$PackId.details.*.pmtiles" -ErrorAction SilentlyContinue |
+      ForEach-Object { $_.FullName }
+    $targets += Get-ChildItem -LiteralPath $productRoot -File -ErrorAction SilentlyContinue |
+      Where-Object { $_.Name -like "$PackId.swap-*.pmtiles" -or $_.Name -like "$PackId.swap-*.manifest.json" } |
+      ForEach-Object { $_.FullName }
+    # Register intent before the first unlink. A worker only accepts this as a
+    # completed removal after checking that no public map files remain.
+    Write-TerraSysMapCommit $root $PackId $MaintenanceJobId 'removed'
+    foreach ($target in $targets) {
+      $resolved = [IO.Path]::GetFullPath($target)
+      if (-not $resolved.StartsWith("$productRoot$([IO.Path]::DirectorySeparatorChar)", [StringComparison]::OrdinalIgnoreCase)) {
+        throw "Refusing to remove a path outside the PMTiles product root."
+      }
+      if (Test-Path -LiteralPath $resolved -PathType Leaf) { Remove-Item -LiteralPath $resolved -Force }
     }
-    if (Test-Path -LiteralPath $resolved -PathType Leaf) { Remove-Item -LiteralPath $resolved -Force }
   }
+  finally {
+    if ($scopeLease) { $scopeLease.Dispose() }
+    $operationLock.Dispose()
   }
-  finally { $operationLock.Dispose() }
   Write-Host "$PackId current, rollback, and incomplete map products removed. Regional PBF, boundaries, and version audit metadata were retained."
   exit 0
 }

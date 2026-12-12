@@ -49,6 +49,7 @@ New-Item -ItemType Directory -Force -Path $backupRoot, $recoveryRoot | Out-Null
 $operationLock = [IO.File]::Open((Join-Path $recoveryRoot 'operation.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
 try {
   if (Test-Path -LiteralPath (Join-Path $recoveryRoot 'active.json')) { throw 'Recover the interrupted restore before backing up.' }
+  if (Test-Path -LiteralPath (Join-Path $recoveryRoot 'offline.json')) { throw 'Finish the offline restore before backing up.' }
   New-Item -ItemType Directory -Path $stage | Out-Null
   Write-Host "Creating PostGIS backup..."
   # Keep the exporting transaction open until pg_dump has imported its snapshot.
@@ -58,7 +59,11 @@ BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
 SELECT pg_export_snapshot() AS snapshot_id \gset
 \setenv TERRASYS_SNAPSHOT :snapshot_id
 \! pg_dump -U gis -d terrasys -Fc --snapshot="$TERRASYS_SNAPSHOT" -f __DUMP__.part && mv __DUMP__.part __DUMP__
-SELECT json_build_object('files', COALESCE(json_agg(ref), '[]'::json)) FROM
+SELECT json_build_object('counts', json_build_object(
+  'places', (SELECT count(*) FROM app.places), 'tracks', (SELECT count(*) FROM app.tracks),
+  'media', (SELECT count(*) FROM app.media), 'collections', (SELECT count(*) FROM app.collections),
+  'referencePlaces', (SELECT count(*) FROM app.reference_places)),
+  'files', COALESCE(json_agg(ref), '[]'::json)) FROM
   (SELECT DISTINCT stored_path, byte_size, sha256 FROM app.media ORDER BY stored_path) AS ref;
 COMMIT;
 '@
@@ -77,6 +82,11 @@ COMMIT;
 
   $entries = [Collections.Generic.List[object]]::new()
   $entries.Add((Get-BackupEntry $dumpFile 'terrasys.dump'))
+  if ($snapshot.PSObject.Properties['counts']) {
+    $countsPath = Join-Path $stage 'counts.json'
+    [IO.File]::WriteAllText($countsPath, ($snapshot.counts | ConvertTo-Json), [Text.UTF8Encoding]::new($false))
+    $entries.Add((Get-BackupEntry $countsPath 'counts.json'))
+  }
   $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
   foreach ($ref in $snapshot.files) {
     $relative = ([string]$ref.stored_path).Replace('\', '/')

@@ -1,7 +1,8 @@
 [CmdletBinding(DefaultParameterSetName = 'Restore')]
 param(
   [Parameter(Mandatory = $true, ParameterSetName = 'Restore')][string]$BackupDirectory,
-  [Parameter(Mandatory = $true, ParameterSetName = 'Recover')][switch]$RecoverInterrupted
+  [Parameter(Mandatory = $true, ParameterSetName = 'Recover')][switch]$RecoverInterrupted,
+  [IO.FileStream]$RecoveryLease
 )
 
 $ErrorActionPreference = "Stop"
@@ -17,6 +18,13 @@ $workerStopRequest = Join-Path $maintenanceRoot 'stop.request'
 $workerStatePath = Join-Path $maintenanceRoot 'worker.json'
 $workerResume = $false
 New-Item -ItemType Directory -Force -Path $recoveryRoot | Out-Null
+$serviceLock = $null
+if ($RecoveryLease) { Assert-TerraSysRecoveryLease $root $RecoveryLease }
+else { $serviceLock = Enter-TerraSysServiceStart $root -ForRestore }
+try {
+if (-not $RecoveryLease -and (Test-Path -LiteralPath (Join-Path $recoveryRoot 'offline.json'))) {
+  throw 'Resume the outer offline recovery using restore-offline-kit.ps1 -Resume.'
+}
 $restoreLock = [IO.File]::Open((Join-Path $recoveryRoot 'operation.lock'), [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
 
 function Assert-NativeSuccess([string]$Operation) {
@@ -55,17 +63,18 @@ function Resume-RestoreWorker {
 }
 
 function Restore-OriginalPersonalData([object]$State, [string]$Work) {
+  $null = Get-TerraSysPersonalRestoreTarget $root $State.targetIdentity
   $originalMedia = Join-Path $Work 'media.original'
   if ($State.databaseAttempted) {
     # A killed host-side docker client may leave pg_restore running in the
     # container. End only this restore's connection before replaying its safety dump.
-    docker exec terrasys-postgis psql -v ON_ERROR_STOP=1 -U gis -d terrasys -c "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name='terrasys-restore-$($State.id)' AND pid<>pg_backend_pid()" | Out-Host
+    docker exec $containerId psql -v ON_ERROR_STOP=1 -U gis -d terrasys -c "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name='terrasys-restore-$($State.id)' AND pid<>pg_backend_pid()" | Out-Host
     Assert-NativeSuccess 'Stopping an interrupted restore connection'
     $safetyDump = Join-Path $Work 'before.dump'
     if (-not (Test-Path -LiteralPath $safetyDump -PathType Leaf)) { throw "Restore safety dump is missing: $safetyDump" }
-    docker cp $safetyDump "terrasys-postgis:/tmp/terrasys-restore-$($State.id).before.dump"
+    docker cp $safetyDump "${containerId}:/tmp/terrasys-restore-$($State.id).before.dump"
     Assert-NativeSuccess 'Copying the restore safety dump'
-    docker exec -e "PGAPPNAME=terrasys-restore-$($State.id)" terrasys-postgis pg_restore -U gis -d terrasys --single-transaction --clean --if-exists --no-owner "/tmp/terrasys-restore-$($State.id).before.dump" | Out-Host
+    docker exec -e "PGAPPNAME=terrasys-restore-$($State.id)" $containerId pg_restore -U gis -d terrasys --single-transaction --clean --if-exists --no-owner "/tmp/terrasys-restore-$($State.id).before.dump" | Out-Host
     Assert-NativeSuccess 'Restoring the previous personal database'
   }
   if ($State.originalMediaExists) {
@@ -87,21 +96,28 @@ function Restore-OriginalPersonalData([object]$State, [string]$Work) {
 try {
 if ($RecoverInterrupted) {
   if (-not (Test-Path -LiteralPath $recoveryState -PathType Leaf)) { throw 'No interrupted personal-data restore needs recovery.' }
-  $state = Get-Content -Raw -LiteralPath $recoveryState | ConvertFrom-Json
+  $state = Get-Content -Raw -Encoding UTF8 -LiteralPath $recoveryState | ConvertFrom-Json
   if ($state.schemaVersion -ne 1 -or $state.id -notmatch '^[a-f0-9]{32}$') { throw 'Invalid restore recovery journal; preserve it for manual recovery.' }
+  if (-not $state.PSObject.Properties['targetIdentity'] -or -not $state.targetIdentity) {
+    throw 'This legacy checkpoint has no target identity. Preserve it and verify the database and media manually before recovery.'
+  }
   $work = Join-Path $recoveryRoot ([string]$state.id)
   Push-Location $services
   try {
+    $identity = Get-TerraSysPersonalRestoreTarget $root $state.targetIdentity
+    $containerId = $identity.container
     $recoveryWorkerWasRunning = Suspend-RestoreWorker
     if ($recoveryWorkerWasRunning) {
       $state | Add-Member -NotePropertyName workerWasRunning -NotePropertyValue $true -Force
       Write-TerraSysMapJournal -Path $recoveryState -Journal $state
     }
-    docker compose up -d postgis | Out-Host
-    Assert-NativeSuccess 'Starting PostgreSQL for interrupted-restore recovery'
+    if (-not $RecoveryLease) {
+      docker start $containerId | Out-Host
+      Assert-NativeSuccess 'Starting PostgreSQL for interrupted-restore recovery'
+    }
     $databaseReady = $false
     for ($attempt = 0; $attempt -lt 30; $attempt++) {
-      docker exec terrasys-postgis pg_isready -h 127.0.0.1 -U gis -d terrasys *> $null
+      docker exec $containerId pg_isready -h 127.0.0.1 -U gis -d terrasys *> $null
       if ($LASTEXITCODE -eq 0) { $databaseReady = $true; break }
       Start-Sleep -Seconds 1
     }
@@ -111,8 +127,8 @@ if ($RecoverInterrupted) {
     Restore-OriginalPersonalData -State $state -Work $work
     Remove-Item -LiteralPath $recoveryState -Force
     $restart = @($state.runningServices | Where-Object { $_ -in @('api', 'martin') })
-    if ($restart.Count) { docker compose up -d --force-recreate @restart | Out-Host; Assert-NativeSuccess 'Restarting recovered services' }
-    if ($state.workerWasRunning) { Resume-RestoreWorker }
+    if (-not $RecoveryLease -and $restart.Count) { docker compose up -d --force-recreate @restart | Out-Host; Assert-NativeSuccess 'Restarting recovered services' }
+    if (-not $RecoveryLease -and $state.workerWasRunning) { Resume-RestoreWorker }
   }
   finally { Pop-Location }
   Write-Host "Interrupted restore rolled back. Safety checkpoint retained at $work"
@@ -139,7 +155,7 @@ if (-not (Test-Path $dump) -or -not (Test-Path $manifest)) {
   throw "The backup is incomplete."
 }
 
-$parsedManifest = Get-Content -Raw $manifest | ConvertFrom-Json
+$parsedManifest = Get-Content -Raw -Encoding UTF8 $manifest | ConvertFrom-Json
 $entries = @($parsedManifest)
 if ($entries.Count -eq 0) {
   throw "The backup manifest is empty."
@@ -191,39 +207,46 @@ $runningServices = @()
 $safetyContainerPath = $null
 $restoreContainerPath = $null
 try {
+  $identity = Get-TerraSysPersonalRestoreTarget $root
+  $containerId = $identity.container
   $workerResume = Suspend-RestoreWorker
   $runningServices = @(docker compose ps --status running --services | Where-Object { $_ -in @('api', 'martin') })
   Assert-NativeSuccess 'Inspecting services before restore'
   docker compose stop api martin | Out-Host
   $servicesStopped = $true
   Assert-NativeSuccess "Stopping API and Martin"
+  $null = Get-TerraSysPersonalRestoreTarget $root $identity
   $safetyContainerPath = "/tmp/terrasys-restore-$restoreId.before.dump"
   $restoreContainerPath = "/tmp/terrasys-restore-$restoreId.dump"
-  docker exec terrasys-postgis pg_dump -U gis -d terrasys -Fc -f $safetyContainerPath
+  docker exec $containerId pg_dump -U gis -d terrasys -Fc -f $safetyContainerPath
   Assert-NativeSuccess 'Creating the restore safety checkpoint'
-  docker cp "terrasys-postgis:$safetyContainerPath" (Join-Path $work 'before.dump')
+  docker cp "${containerId}:$safetyContainerPath" (Join-Path $work 'before.dump')
   Assert-NativeSuccess 'Saving the restore safety checkpoint'
   if ((Get-Item -LiteralPath (Join-Path $work 'before.dump')).Length -lt 1024) { throw 'The restore safety dump is unexpectedly small.' }
-  docker cp $dump "terrasys-postgis:$restoreContainerPath"
+  docker cp $dump "${containerId}:$restoreContainerPath"
   Assert-NativeSuccess "Copying the restore dump"
-  $state = [ordered]@{ schemaVersion = 1; id = $restoreId; originalMediaExists = (Test-Path -LiteralPath $mediaRoot -PathType Container); runningServices = $runningServices; workerWasRunning = $workerResume; databaseAttempted = $false }
+  $state = [ordered]@{ schemaVersion = 1; id = $restoreId; targetIdentity = $identity; originalMediaExists = (Test-Path -LiteralPath $mediaRoot -PathType Container); runningServices = $runningServices; workerWasRunning = $workerResume; databaseAttempted = $false }
   Write-TerraSysMapJournal -Path $recoveryState -Journal $state
   if ($state.originalMediaExists) { Move-Item -LiteralPath $mediaRoot -Destination (Join-Path $work 'media.original') }
   Move-Item -LiteralPath $stagedMedia -Destination $mediaRoot
+  $null = Get-TerraSysPersonalRestoreTarget $root $identity
   $state.databaseAttempted = $true
   Write-TerraSysMapJournal -Path $recoveryState -Journal $state
-  docker exec -e "PGAPPNAME=terrasys-restore-$restoreId" terrasys-postgis pg_restore -U gis -d terrasys --single-transaction --clean --if-exists --no-owner $restoreContainerPath | Out-Host
+  docker exec -e "PGAPPNAME=terrasys-restore-$restoreId" $containerId pg_restore -U gis -d terrasys --single-transaction --clean --if-exists --no-owner $restoreContainerPath | Out-Host
   $restoreExit = $LASTEXITCODE
   if ($restoreExit -ne 0) {
     # A nonzero Docker-client result can also mean a lost connection after the
     # server committed. Conservatively replay the safety dump before old media.
     throw "Restoring PostgreSQL failed with exit code $restoreExit."
   }
-  & (Join-Path $PSScriptRoot "migrate-terrasys.ps1")
-  $null = Assert-TerraSysRestoredMedia -Container terrasys-postgis -MediaRoot $mediaRoot
+  & (Join-Path $PSScriptRoot "migrate-terrasys.ps1") -Container $containerId
+  $null = Assert-TerraSysRestoredMedia -Container $containerId -MediaRoot $mediaRoot
+  $null = Get-TerraSysPersonalRestoreTarget $root $identity
   Remove-Item -LiteralPath $recoveryState -Force
-  docker compose up -d --force-recreate api martin web | Out-Host
-  Assert-NativeSuccess "Restarting API, Martin, and web"
+  if (-not $RecoveryLease) {
+    docker compose up -d --force-recreate api martin web | Out-Host
+    Assert-NativeSuccess "Restarting API, Martin, and web"
+  }
 }
 catch {
   $restoreError = $_
@@ -241,14 +264,15 @@ catch {
 }
 finally {
   try {
-    if ($servicesStopped -and $safeToRestart -and -not (Test-Path -LiteralPath $recoveryState) -and @($runningServices).Count) {
+    if (-not $RecoveryLease -and $servicesStopped -and $safeToRestart -and -not (Test-Path -LiteralPath $recoveryState) -and @($runningServices).Count) {
+      $null = Get-TerraSysPersonalRestoreTarget $root $identity
       docker compose up -d @runningServices | Out-Host
       Assert-NativeSuccess 'Restoring the previous service availability'
     }
     foreach ($temporaryDump in @($safetyContainerPath, $restoreContainerPath)) {
-      if ($temporaryDump) { docker exec terrasys-postgis rm -f $temporaryDump 2>$null }
+      if ($temporaryDump) { docker exec $containerId rm -f $temporaryDump 2>$null }
     }
-    if ($workerResume -and $safeToRestart -and -not (Test-Path -LiteralPath $recoveryState)) { Resume-RestoreWorker }
+    if (-not $RecoveryLease -and $workerResume -and $safeToRestart -and -not (Test-Path -LiteralPath $recoveryState)) { Resume-RestoreWorker }
   }
   finally { Pop-Location }
 }
@@ -257,3 +281,5 @@ Write-Host "Restore completed from $target"
 Write-Host "Previous personal data retained at $work"
 }
 finally { $restoreLock.Dispose() }
+}
+finally { if ($serviceLock) { $serviceLock.Dispose() } }

@@ -3,6 +3,7 @@ param(
   [string]$PackId,
   [string]$MaintenanceJobId = "",
   [string]$ManifestPath = "",
+  [IO.FileStream]$PackLock,
   [switch]$DeferCleanup
 )
 
@@ -42,6 +43,16 @@ function Assert-Pmtiles([string]$Path) {
   }
 }
 
+$ownedLock = $null
+if ($PackLock) {
+  if (-not $PackLock.CanWrite -or $PackLock.Name -ne (Get-TerraSysMapPaths $outputRoot $PackId).Lock) {
+    throw 'Invalid map build lock.'
+  }
+} else {
+  $ownedLock = Enter-TerraSysMapLock $outputRoot $PackId
+}
+try {
+Restore-TerraSysMapActivation $outputRoot $PackId
 $manifest = Get-Content -Raw -LiteralPath $manifestPath | ConvertFrom-Json
 $sourceRelative = [string]$manifest.source.file
 $source = Join-Path $root $sourceRelative
@@ -150,3 +161,5 @@ catch {
 finally {
   Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue
 }
+}
+finally { if ($ownedLock) { $ownedLock.Dispose() } }

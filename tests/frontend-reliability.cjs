@@ -286,7 +286,7 @@ function routeFixture() {
       return request.promise;
     }
   });
-  loadFunctions(context, ["invalidateRoute", "clearRoute", "setRouteLocation", "runRoute", "saveRouteTrack", "routePointLabel", "setRouteCosting", "editRouteLocation", "closeRoutePanel", "searchRouteLocation"]);
+  loadFunctions(context, ["trackBounds", "lineSegments", "invalidateRoute", "clearRoute", "setRouteLocation", "runRoute", "saveRouteTrack", "routePointLabel", "setRouteCosting", "editRouteLocation", "closeRoutePanel", "searchRouteLocation"]);
   return { context, state, elements, requests, call: (name, ...args) => context[name](...args) };
 }
 
@@ -440,10 +440,19 @@ test("clearing or dismissing suggestions prevents both late results and error fa
 function personalFixture() {
   const messages = [];
   const submit = { disabled: false };
-  const state = { searchQuery: "", searchIntent: 0, refreshId: 0, map: { getSource: noop } };
+  const state = { searchQuery: "", searchIntent: 0, refreshId: 0, pendingCollections: new Set(), map: { getSource: noop } };
+  const makeSelect = () => ({
+    options: [], querySelector() { return this.options.find((option) => option.dataset.custom); },
+    add(option) { this.options.push(option); option.remove = () => this.options.splice(this.options.indexOf(option), 1); },
+    set value(value) { this.selected = this.options.find((option) => option.value === value); },
+    get value() { return this.selected?.value || ""; }
+  });
+  const feedback = () => ({ classList: { toggle: noop }, textContent: "" });
   const elements = new Proxy({
     placeDialog: { open: false, close() { this.open = false; }, showModal() { this.open = true; } },
-    placeForm: { querySelector: () => submit },
+    placeForm: { querySelector: () => submit }, trackForm: { querySelector: () => submit },
+    placeCategory: makeSelect(), trackActivity: makeSelect(),
+    placeFeedback: feedback(), trackFeedback: feedback(), collectionFeedback: feedback(),
     placeCollectionChoices: { querySelectorAll: () => [] },
     gpxInput: { files: [{ name: "tracks.gpx", size: 98, lastModified: 1 }] },
     refreshWarning: { hidden: true }
@@ -451,12 +460,14 @@ function personalFixture() {
   const context = vm.createContext({
     state, elements, setTimeout: noop, crypto: require("node:crypto").webcrypto,
     FormData: class { append() {} }, showToast: (message) => messages.push(message),
-    featureTags: () => [], featureCollections: () => [], renderPlaceCollectionChoices: noop,
+    Option: class { constructor(text, value) { Object.assign(this, { text, value, dataset: {} }); } },
+    featureCollections: () => [], renderPlaceCollectionChoices: noop,
     setMode: noop, updateStatus: noop, renderCollectionControls: noop, updateListCaption: noop,
     renderPersonalList: noop, updateSearchMap: noop, api: async () => []
   });
   loadFunctions(context, ["refreshData", "refreshAfterWrite", "retryPersonalRefresh", "importGpx",
-    "openPlaceDialog", "savePlace", "newOperationId"]);
+    "editorFeedback", "featureTags", "formatEditorTags", "readEditorTags", "selectEditorValue",
+    "openPlaceDialog", "placeDraft", "savePlace", "trackDraft", "newOperationId"]);
   return { state, elements, messages, context, submit };
 }
 
@@ -700,17 +711,336 @@ test("terrain revision switches both map protocols once without reloading the ed
   assert.deepEqual(removed, ["old-dem", "old-lines"]);
 });
 
-test("local inventory completion cannot acknowledge an outstanding upstream check", async () => {
+function inventoryFixture(api) {
   const source = fs.readFileSync(path.join(__dirname, "../web/src/resources.js"), "utf8");
   const notices = [];
+  const renders = [];
+  const state = { selected: new Set(["A", "removed"]), packs: [{ id: "A", upstreamSourceSequence: "100" }] };
+  const context = vm.createContext({
+    state, api, setTimeout: (resolve) => resolve(), showNotice: (notice) => notices.push(notice),
+    render: () => renders.push([state.inventory.generatedAt, state.packs[0].upstreamSourceSequence])
+  });
+  vm.runInContext(source.slice(source.indexOf("function updateState"), source.indexOf("async function refresh(")), context);
+  return { context, notices, state, renders };
+}
+
+test("upstream completion waits for matching package rows and updates bulk selection", async () => {
+  const packList = deferred();
   const replies = [
     { generatedAt: "local", upstream: { checkedAt: "before" } },
     { generatedAt: "upstream", upstream: { checkedAt: "after" } }
   ];
-  const context = vm.createContext({ state: {}, setTimeout: (resolve) => resolve(), render: noop,
-    api: async () => replies.shift(), showNotice: (notice) => notices.push(notice) });
-  vm.runInContext(source.slice(source.indexOf("async function watchInventoryRefresh"), source.indexOf("async function refresh(")), context);
-  await context.watchInventoryRefresh("old", { previousCheck: "before" });
-  assert.equal(context.state.inventory.generatedAt, "upstream");
+  const calls = [];
+  const { context, notices, renders, state } = inventoryFixture((url) => {
+    calls.push(url);
+    return url === "/map-packs" ? packList.promise : replies.shift();
+  });
+  const watching = context.watchInventoryRefresh("old", { previousCheck: "before" });
+  await flush();
+  assert.deepEqual(calls, ["/resources?cached=true", "/resources?cached=true", "/map-packs"]);
+  assert.deepEqual(notices, []);
+  assert.deepEqual(renders, []);
+  packList.resolve({ packs: [{ id: "A", installed: true, upstreamSourceSequence: "101", updateAvailable: true }] });
+  await watching;
+  assert.deepEqual(renders, [["upstream", "101"]]);
+  assert.deepEqual([...state.selected], ["A"]);
+  assert.ok(state.packs[0].updateAvailable);
   assert.deepEqual(notices, ["上游版本检查完成"]);
+});
+
+test("an older package response cannot overwrite a newer inventory", async () => {
+  const stale = deferred();
+  let scans = 0;
+  const { context, renders, notices } = inventoryFixture((url) => {
+    if (url === "/map-packs") return scans === 1 ? stale.promise : { packs: [{ id: "A", upstreamSourceSequence: "102" }] };
+    return { generatedAt: ++scans, upstream: { checkedAt: String(scans) } };
+  });
+  const first = context.watchInventoryRefresh("old", { previousCheck: "0" });
+  await flush();
+  await context.watchInventoryRefresh("old", { previousCheck: "1" });
+  stale.resolve({ packs: [{ id: "A", upstreamSourceSequence: "101" }] });
+  await first;
+  assert.deepEqual(renders, [[2, "102"]]);
+  assert.deepEqual(notices, ["上游版本检查完成"]);
+});
+
+function collectionFixture() {
+  const { context, state, elements } = personalFixture();
+  const writes = [];
+  elements.collectionDialog.open = true;
+  elements.collectionName.focus = noop;
+  state.collections = ["A", "B"].map((id) => ({ id, name: "collection " + id, color: "#ffffff", updated_at: "2026-12-12T00:00:00.123456Z" }));
+  context.window = { confirm: () => true };
+  context.refreshAfterWrite = noop;
+  context.api = (url, options) => {
+    const request = { url, method: options.method, payload: options.body && JSON.parse(options.body), ...deferred() };
+    writes.push(request);
+    return request.promise;
+  };
+  loadFunctions(context, ["resetCollectionForm", "collectionDraft", "mergeCollectionDraft", "saveCollection", "handleCollectionManagerClick"]);
+  const save = () => context.saveCollection({ preventDefault: noop });
+  const click = (id, action) => context.handleCollectionManagerClick({
+    target: { closest: (q) => q === "[data-collection-id]" ? { dataset: { collectionId: id } } : q === "[data-collection-" + action + "]" }
+  });
+  return { context, elements, writes, click, save };
+}
+
+test("a collection save or deletion cannot reset another editor or change PUT to POST", async () => {
+  for (const action of ["save", "delete"]) {
+    const { elements, writes, click, save } = collectionFixture();
+    await click("A", "edit");
+    const first = action === "delete" ? click("A", "delete") : save();
+    await click("B", "edit");
+    elements.collectionNote.value = "Draft B";
+    writes[0].resolve({ id: "A" });
+    await first;
+    assert.equal(elements.collectionId.value, "B");
+    assert.equal(elements.collectionNote.value, "Draft B");
+    const next = save();
+    assert.equal(writes[1].method, "PUT");
+    assert.equal(writes[1].url, "/collections/B");
+    writes[1].resolve({ id: "B" });
+    await next;
+    assert.equal(elements.collectionId.value, "");
+  }
+});
+
+test("editing during create preserves the draft and the new collection ID", async () => {
+  const { context, elements, writes, save } = collectionFixture();
+  context.resetCollectionForm();
+  elements.collectionName.value = "new";
+  const first = save();
+  await save();
+  assert.equal(writes.length, 1);
+  elements.collectionNote.value = "added while saving";
+  writes[0].resolve({ id: "new-id", updated_at: "v1" });
+  await first;
+  assert.equal(elements.collectionNote.value, "added while saving");
+  assert.equal(elements.collectionId.value, "new-id");
+  const next = save();
+  assert.equal(writes[1].url, "/collections/new-id");
+  assert.equal(writes[1].payload.updated_at, "v1");
+  writes[1].resolve({ id: "new-id" });
+  await next;
+});
+
+test("first upload and last deletion update photo markers and protect replacement details", async () => {
+  const { context, state, elements } = personalFixture();
+  const markers = [], grids = [], deleting = deferred();
+  let count = 0;
+  context.window = { confirm: () => true };
+  context.api = async (url, options) => {
+    if (options?.method === "POST") { count = 1; return { id: "photo" }; }
+    if (options?.method === "DELETE") { await deleting.promise; count = 0; return {}; }
+    if (url === "/places.geojson") return { features: [{ properties: { id: "A", media_count: count } }] };
+    return [];
+  };
+  context.loadPersonalMedia = (kind, id) => grids.push(id);
+  state.map.getSource = (id) => id === "personal-places" ? {
+    setData: (places) => markers.push(places.features[0].properties.media_count)
+  } : null;
+  loadFunctions(context, ["uploadPersonalPhoto", "handleDetailMediaClick", "refreshAfterMediaWrite"]);
+  state.selectedMapFeature = { kind: "personal", feature: { properties: { id: "A" } } };
+  state.activePhotoTarget = { kind: "personal", id: "A" };
+  elements.photoInput.files = [{}];
+  await context.uploadPersonalPhoto();
+  assert.deepEqual(markers, [1]);
+  const removal = context.handleDetailMediaClick({ target: { closest: () => ({ dataset: { mediaDelete: "photo" } }) } });
+  state.selectedMapFeature = { kind: "personal", feature: { properties: { id: "B" } } };
+  deleting.resolve();
+  await removal;
+  assert.deepEqual(markers, [1, 0]);
+  assert.deepEqual(grids, ["A"]);
+});
+
+test("late personal record deletion preserves the user's new selection", async () => {
+  const { context, state } = personalFixture();
+  const first = deferred();
+  const closed = [], saved = [];
+  context.window = { confirm: () => true };
+  context.api = () => first.promise;
+  context.closeMapFeatureDetail = () => closed.push(state.selectedMapFeature.kind);
+  context.refreshAfterWrite = (message) => saved.push(message);
+  loadFunctions(context, ["deleteSelectedPersonalRecord"]);
+  state.selectedMapFeature = { kind: "personal", feature: { properties: { id: "A" } } };
+  const removal = context.deleteSelectedPersonalRecord();
+  state.selectedMapFeature = { kind: "track", feature: { properties: { id: "B" } } };
+  first.resolve();
+  await removal;
+  assert.deepEqual(closed, []);
+  assert.deepEqual(saved, ["点位已删除"]);
+  await context.deleteSelectedPersonalRecord();
+  assert.deepEqual(closed, ["track"]);
+});
+
+test("GPX reports skipped tracks and skipped segments separately", async () => {
+  const { context, messages } = personalFixture();
+  context.api = async (url) => url === "/imports/gpx" ? { count: 3, skippedTracks: 1, skippedSegments: 2 } : [];
+  await context.importGpx();
+  assert.match(messages[0], /已导入 3 条轨迹.*跳过1 条轨迹和2 个片段/);
+});
+
+test("track and place edits keep custom types, quoted tags and drafts submitted during a pending write", async () => {
+  for (const kind of ["track", "place"]) {
+    const { context, state, elements } = personalFixture();
+    const writes = [], pending = deferred();
+    const tags = ["Taiwan, Taipei", 'Museum "A"', "part 3"];
+    const feature = { type: "Feature", properties: {
+      id: "demo", version: 4, name: "Test", category: "restaurant", activity: "running", note: "old", tags
+    }, geometry: { type: "Point", coordinates: [118, 32] } };
+    state.tracks = state.places = { features: [feature] };
+    elements.trackDialog = { ...elements.placeDialog };
+    elements.trackName.focus = noop;
+    context.refreshAfterWrite = noop;
+    context.closeMapFeatureDetail = noop;
+    context.api = (url, options) => {
+      writes.push(JSON.parse(options.body));
+      return pending.promise;
+    };
+    loadFunctions(context, ["findFeature", "openTrackDialog", "saveTrack"]);
+    const isPlace = kind === "place";
+    (isPlace ? context.openPlaceDialog : context.openTrackDialog)(feature);
+    const save = () => (isPlace ? context.savePlace : context.saveTrack)({ preventDefault: noop });
+    const note = elements[kind + "Note"], dialog = elements[kind + "Dialog"];
+    note.value = "first";
+    const saving = save();
+    assert.deepEqual(writes[0].tags, tags);
+    assert.equal(isPlace ? writes[0].category : writes[0].activity, isPlace ? "restaurant" : "running");
+    note.value = "more changes";
+    pending.resolve({ id: "demo", version: 5 });
+    await saving;
+    assert.equal(dialog.open, true);
+    assert.equal(note.value, "more changes");
+    elements[kind + "Tags"].value += ", next";
+    await save();
+    assert.equal(writes[1].version, 5);
+    assert.equal(writes[1].note, "more changes");
+    assert.deepEqual(writes[1].tags, [...tags, "next"]);
+    assert.equal(dialog.open, false);
+  }
+});
+
+test("continued editing after place creation switches to PUT and retains the new version", async () => {
+  const { context, elements } = personalFixture();
+  const created = deferred(), sent = [];
+  context.api = (url, options) => {
+    sent.push([url, options.method, JSON.parse(options.body).version]);
+    return created.promise;
+  };
+  context.refreshAfterWrite = noop;
+  context.openPlaceDialog([118, 32]);
+  elements.placeName.value = "A";
+  const first = context.savePlace({ preventDefault: noop });
+  elements.placeName.value = "B";
+  created.resolve({id:"new",version:1});
+  await first;
+  assert.equal(elements.placeDialog.open, true);
+  await context.savePlace({ preventDefault: noop });
+  assert.deepEqual(sent, [["/places", "POST", undefined], ["/places/new", "PUT", 1]]);
+});
+
+test("reopening a pending collection keeps its draft and advances the exact concurrency token", async () => {
+  const { elements, writes, click, save } = collectionFixture();
+  await click("A", "edit");
+  elements.collectionNote.value = "keep";
+  const pending = save();
+  await click("A", "edit");
+  assert.equal(elements.collectionNote.value, "keep");
+  elements.collectionName.value = "rename";
+  assert.equal(writes[0].payload.updated_at, "2026-12-12T00:00:00.123456Z");
+  writes[0].resolve({ ...writes[0].payload, id: "A", updated_at: "v2" });
+  await pending;
+  const next = save();
+  assert.equal(writes[1].payload.updated_at, "v2");
+  assert.equal(writes[1].payload.note, "keep");
+  writes[1].resolve({ id: "A" });
+  await next;
+});
+
+test("collection conflicts preserve input and merge only untouched fields after review", async () => {
+  const { context, elements, writes, click, save } = collectionFixture();
+  await click("A", "edit");
+  elements.collectionName.value = "my title";
+  for (const code of ["collection_name_taken","collection_changed"]) {
+    const pending = save();
+    writes.at(-1).reject(Object.assign(Error("conflict"), {status:409, code}));
+    await pending;
+    assert.equal(elements.collectionFeedback.textContent, "conflict");
+    assert.equal(elements.collectionName.value, "my title");
+    assert.equal(elements.collectionMerge.hidden, code === "collection_name_taken");
+  }
+  context.api = async () => [{id:"A", name:"collection A", note:"their note", color:"#ffffff", updated_at:"latest"}];
+  await context.mergeCollectionDraft();
+  assert.equal(elements.collectionNote.value, "their note");
+  assert.equal(elements.collectionName.value, "my title");
+  assert.equal(context.state.collectionSession.original.updated_at, "latest");
+  assert.equal(elements.collectionMerge.hidden, true);
+});
+
+test("track navigation and rendering use the short arc, and nearby does not connect separate GPX legs", async () => {
+  const { context, state, elements } = personalFixture();
+  loadFunctions(context, ["lineSegments", "distanceToTrack", "relatedTracksForPlace", "trackBounds",
+    "renderedLineGeometry", "renderedTracks", "showPersonalTrackDetail"]);
+  const crossing = { type:"LineString", coordinates:[[179.9,51.1],[-179.9,51.1]] };
+  const parts = { type:"MultiLineString", coordinates:[[[0,0],[3,0]],[[5,0],[6,0]]] };
+  const tracks = [crossing, parts].map((geometry,id) => ({ geometry, properties:{id} }));
+  state.tracks = {features:tracks};
+  assert.ok(context.trackBounds(crossing)[1][0] - context.trackBounds(crossing)[0][0] < 1);
+  const display = context.renderedTracks(state.tracks);
+  assert.equal(display.features[0].geometry.type, "MultiLineString");
+  assert.equal(display.features[1], tracks[1]);
+  assert.equal(crossing.coordinates.length, 2);
+  assert.ok(context.distanceToTrack([180,51.1], crossing) < 10);
+  assert.ok(context.distanceToTrack([0,51.1], crossing) > 5000000);
+  assert.equal(context.relatedTracksForPlace([0,0]).length, 1);
+  assert.ok(context.distanceToTrack([1.5,0], parts) < 0.01);
+  assert.equal(context.relatedTracksForPlace([4,0]).length, 0);
+  assert.equal(context.distanceToTrack([0,0], {type:"LineString",coordinates:[[0,0],[0,0]]}), 0);
+  Object.assign(context, {closeRoutePanel:noop,resetDetailContext:noop,renderDetailRows:noop,
+    formatDate:noop,setDetailButton:noop,setSelectedFeatureMarker:noop,icons:noop,loadPersonalMedia:noop,
+    document:{body:{classList:{add:noop}}}});
+  elements.detailAvailability.dataset = {};
+  await context.showPersonalTrackDetail(tracks[0]);
+  assert.deepEqual([...state.selectedMapFeature.coordinate], [179.9,51.1]);
+});
+
+test("offline upstream responses never mark cached results current or enqueue them in a mixed selection", async () => {
+  const source = fs.readFileSync(path.join(__dirname,"../web/src/resources.js"),"utf8");
+  const packs = [
+    { id:"A", installed:true, sourceSequence:"1", updateError:"offline", upstreamSourceSequence:"2", updateAvailable:true },
+    { id:"B", installed:true, sourceSequence:"2", updateStatus:"current" },
+    { id:"C", installed:true, sourceSequence:"2", updateStatus:"upstream",updateAvailable:true },
+    { id:"D", installed:true, sourceSequence:"2", updateStatus:"unknown" }
+  ];
+  const {context,state,notices} = inventoryFixture((url) => url === "/map-packs" ? {packs} :
+    {generatedAt:"new",upstream:{checkedAt:"now"},updateChecks:[{id:"A",statusKind:"unknown",updateError:"offline"}]});
+  await context.watchInventoryRefresh("old",{ previousCheck:"then" });
+  assert.match(notices[0], /2 项版本未确认.*1 项检查失败/);
+  assert.equal(context.updateState(packs[0]).label,"检查失败");
+  assert.equal(context.updateState(packs[3]).label,"未检查");
+  const rows = {};
+  Object.assign(context,{$: (id) => rows[id] ??= {},formatDate:String,escapeHtml:String});
+  vm.runInContext(source.slice(source.indexOf("function selectedUpdatePlan"),source.indexOf("async function createBulkJobs"))
+    + source.slice(source.indexOf("function renderTasks"),source.indexOf("function render()")),context);
+  state.selected = new Set(["A","B","C","D"]);
+  assert.deepEqual(JSON.parse(JSON.stringify(context.selectedUpdatePlan())),{targets:["C"],current:1,unknown:2});
+  context.renderTasks();
+  assert.match(rows["#updateRows"].innerHTML,/检查失败/);
+  assert.doesNotMatch(rows["#updateRows"].innerHTML,/最新/);
+});
+
+test("resource focus retains the target until the pending animation frame scrolls it into view", () => {
+  const source = fs.readFileSync(path.join(__dirname,"../web/src/resources.js"),"utf8");
+  for (const [view,attr] of [["catalog","data-catalog-pack"],["versions","data-pack-row"]]) {
+    const state = { view, focusPackId: "demo-49" };
+    let frame,scrolled;
+    const context = vm.createContext({state, CSS:{escape:String}, requestAnimationFrame: fn=>{frame=fn;},
+      document:{querySelector: selector=>({scrollIntoView: ()=>{scrolled=selector;}})},
+      icons:noop,renderStorage:noop,renderNavigation:noop,renderVersions:noop,renderCatalog:noop,renderLocal:noop,renderTasks:noop});
+    vm.runInContext(source.slice(source.indexOf("function render()"),source.indexOf("async function createJob(")),context);
+    context.render();
+    assert.equal(state.focusPackId,null);
+    frame();
+    assert.equal(scrolled,'[' + attr + '="demo-49"]');
+  }
 });

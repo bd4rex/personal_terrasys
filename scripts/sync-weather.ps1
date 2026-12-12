@@ -34,6 +34,9 @@ $jqSource = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot "weather-loca
 $jqSource = $jqSource.Replace("`r`n", "`n").Replace("`r", "`n")
 [IO.File]::WriteAllText($jqProgram, $jqSource, $utf8NoBom)
 
+. (Join-Path $PSScriptRoot 'map-version-utils.ps1')
+$sourceLease = Enter-TerraSysMapSourceRead $root
+try {
 $installedInputs = @()
 $locations = New-Object System.Collections.Generic.List[object]
 foreach ($dataset in @($catalog.datasets)) {
@@ -94,6 +97,8 @@ foreach ($dataset in @($catalog.datasets)) {
   }
   foreach ($location in $regionalLocations) { [void]$locations.Add($location) }
 }
+}
+finally { $sourceLease.Dispose() }
 if ($installedInputs.Count -lt 1 -or $locations.Count -lt 1) { throw "No enabled installed map regions are available for weather." }
 
 Write-Host "Refreshing weather snapshots for $($locations.Count) cities in $($installedInputs.Count) enabled regions..."

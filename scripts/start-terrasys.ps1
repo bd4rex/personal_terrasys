@@ -1,12 +1,23 @@
 param(
-  [switch]$NoBuild
+  [switch]$NoBuild,
+  [IO.FileStream]$RecoveryLease,
+  [string]$RecoveryKit,
+  [object]$RecoveryFiles
 )
 
 $ErrorActionPreference = "Stop"
 
 $root = Split-Path -Parent $PSScriptRoot
 . (Join-Path $PSScriptRoot 'recovery-checks.ps1')
-Assert-TerraSysRestoreComplete $root
+$offlinePath = Join-Path $root 'data/restore-recovery/offline.json'
+$serviceLock = $null
+if ($RecoveryLease) {
+  Assert-TerraSysRecoveryLease $root $RecoveryLease
+  $recovery = Get-Content -Encoding UTF8 -Raw -LiteralPath $offlinePath | ConvertFrom-Json
+  $NoBuild = $true
+}
+else { $serviceLock = Enter-TerraSysServiceStart $root }
+try {
 . (Join-Path $PSScriptRoot 'shared-index-support.ps1')
 . (Join-Path $PSScriptRoot 'catalog-utils.ps1')
 Repair-TerraSysMapActivations -ProductRoot (Join-Path $root 'products/tiles/pmtiles')
@@ -115,6 +126,10 @@ if (-not (Test-DockerEngine)) {
 }
 
 Repair-TerraSysIndexSwitch -Root $root
+if (Test-Path -LiteralPath (Join-Path $root 'data/maintenance/osm-carto-switch.json')) {
+  . (Join-Path $PSScriptRoot 'carto-switch.ps1')
+  Repair-TerraSysCartoSwitch -Root $root
+}
 if (-not (Test-Path $envFile)) {
   "POSTGRES_PASSWORD=$(New-LocalSecret)" | Set-Content -Encoding ASCII $envFile
 }
@@ -160,7 +175,7 @@ if ($osmCartoImageLine) {
 else {
   $osmCartoManifestPath = Join-Path $root "products\osm-carto\osm-carto.manifest.json"
   if (Test-Path -LiteralPath $osmCartoManifestPath -PathType Leaf) {
-    $osmCartoManifest = Get-Content -Raw -LiteralPath $osmCartoManifestPath | ConvertFrom-Json
+    $osmCartoManifest = Get-Content -Encoding UTF8 -Raw -LiteralPath $osmCartoManifestPath | ConvertFrom-Json
     $osmCartoImage = if ($osmCartoManifest.renderer.runtimeImage) {
       [string]$osmCartoManifest.renderer.runtimeImage
     }
@@ -211,10 +226,11 @@ else {
 }
 $advancedReady = (Test-Path -LiteralPath (Join-Path $root "raw\osm\china\terrasys-core-latest.osm.pbf") -PathType Leaf) -and
   (Test-Path -LiteralPath (Join-Path $valhallaDataPath "terrasys-core-latest.osm.pbf") -PathType Leaf) -and
-  (Test-Path -LiteralPath (Join-Path $root "products\encyclopedia\wikipedia_zh_all_mini_2026-05.zim") -PathType Leaf)
+  (Test-Path -LiteralPath (Join-Path $root "products\encyclopedia\wikipedia_zh_all_mini_2026-05.zim") -PathType Leaf) -and
+  (Test-Path -LiteralPath (Join-Path $root "products\encyclopedia\wikivoyage_zh_all_maxi_2026-06.zim") -PathType Leaf)
 $initialIndex = Join-Path $root 'data/maintenance/validate-shared-index.json'
 if ($advancedReady -and (Test-Path -LiteralPath $initialIndex -PathType Leaf)) {
-  $request = Get-Content -Raw -LiteralPath $initialIndex | ConvertFrom-Json
+  $request = Get-Content -Encoding UTF8 -Raw -LiteralPath $initialIndex | ConvertFrom-Json
   if (-not $request.volume) {
     # First preparation uses external volumes, which Compose cannot create.
     foreach ($entry in @(@('NOMINATIM_VOLUME_NAME','services_terrasys_nominatim_data'), @('OSM_CARTO_VOLUME_NAME','terrasys_osm_carto_data'))) {
@@ -227,6 +243,9 @@ if ($advancedReady -and (Test-Path -LiteralPath $initialIndex -PathType Leaf)) {
   }
 }
 $profileArguments = if ($advancedReady) { @("--profile", "advanced") } else { @() }
+if ($RecoveryLease -and $advancedReady -ne $recovery.advanced) {
+  throw 'Recovered data does not match the expected service profile.'
+}
 
 # Every host-side bind target must exist before Docker starts. Otherwise Docker
 # creates missing paths as root on Linux, which blocks later non-root data builds.
@@ -276,29 +295,98 @@ foreach ($file in @(
 
 Push-Location $services
 try {
-  docker compose up -d postgis | Out-Host
+  $noPull = @()
+  $databaseContainer = 'terrasys-postgis'
+  if ($RecoveryLease) {
+    $recovery.envHash = (Get-FileHash -LiteralPath $envFile).Hash
+    Write-TerraSysMapJournal $offlinePath $recovery
+    $recoveryUrl = Assert-TerraSysRecoveryCompose $root $recovery $password $nominatimPasswordLine.Substring('NOMINATIM_PASSWORD='.Length)
+    $noPull = @('--pull','never','--no-build')
+  }
+  docker compose up -d @noPull postgis | Out-Host
   if ($LASTEXITCODE -ne 0) { throw "Could not start PostGIS." }
+  if ($RecoveryLease) {
+    # Check the actual container before any SQL, including changes to the role.
+    Assert-TerraSysRecoveryVolume 'services_terrasys_postgis_data' $recovery.id
+    $dbInfo = docker inspect terrasys-postgis
+    if ($LASTEXITCODE -ne 0) { throw 'Could not inspect recovery PostGIS.' }
+    $dbContainer = (($dbInfo -join '') | ConvertFrom-Json)[0]
+    if ([string]$dbContainer.Id -cnotmatch '^[0-9a-f]{64}$' -or $dbContainer.Config.Labels.'terrasys.recovery' -ne $recovery.id) {
+      throw 'Unexpected recovery database identity.'
+    }
+    $databaseContainer = $dbContainer.Id
+    $dbMount = @($dbContainer.Mounts | Where-Object { $_.Destination -eq '/var/lib/postgresql/data' })
+    if ($dbMount.Count -ne 1 -or $dbMount[0].Name -cne 'services_terrasys_postgis_data' -or $dbContainer.Image -ne $recovery.images.postgis) {
+      throw 'Unexpected recovery database mount or image.'
+    }
+  }
   $ready = $false
   for ($attempt = 0; $attempt -lt 30; $attempt++) {
     # The image's initialization server listens on its Unix socket only. A TCP
     # probe becomes ready after init scripts finish and the final server starts.
-    docker exec terrasys-postgis pg_isready -h 127.0.0.1 -U gis -d terrasys *> $null
+    docker exec $databaseContainer pg_isready -h 127.0.0.1 -U gis -d terrasys *> $null
     if ($LASTEXITCODE -eq 0) { $ready = $true; break }
     Start-Sleep -Seconds 1
   }
   if (-not $ready) { throw "PostGIS did not become ready." }
 
-  docker exec terrasys-postgis psql -v ON_ERROR_STOP=1 -U gis -d terrasys -c `
+  docker exec $databaseContainer psql -v ON_ERROR_STOP=1 -U gis -d terrasys -c `
     "ALTER ROLE gis PASSWORD '$sqlPassword'" | Out-Host
   if ($LASTEXITCODE -ne 0) { throw "Could not synchronize the PostGIS password." }
-  & (Join-Path $PSScriptRoot "migrate-terrasys.ps1")
+  if ($RecoveryLease) {
+    $restore = Join-Path $PSScriptRoot 'restore-terrasys.ps1'
+    if (-not $recovery.personalRestored) {
+      if (Test-Path -LiteralPath (Join-Path $root 'data/restore-recovery/active.json')) {
+        & $restore -RecoverInterrupted -RecoveryLease $RecoveryLease
+      }
+      $backup = Join-Path $root "backups/$($recovery.databaseBackup)"
+      & $restore -BackupDirectory $backup -RecoveryLease $RecoveryLease
+      # Never import the dump again after a service or optional probe fails.
+      $recovery.personalRestored = $true
+      Write-TerraSysMapJournal $offlinePath $recovery
+    }
+    else {
+      # The target may have changed while an operator resolved a later failure.
+      $null = Assert-TerraSysRestoredMedia -Container $databaseContainer -MediaRoot (Join-Path $root 'data/media')
+    }
+    Restore-TerraSysRecoveryIndexes -Root $root -Kit $RecoveryKit -Recovery $recovery -Journal $offlinePath
+    if ($advancedReady) {
+      docker compose --profile advanced up -d @noPull --no-deps nominatim valhalla kiwix osm-carto | Out-Host
+      if ($LASTEXITCODE -ne 0) { throw 'Could not start isolated recovery dependencies.' }
+      $request = Get-Content -Encoding UTF8 -Raw -LiteralPath $initialIndex | ConvertFrom-Json
+      Register-TerraSysSharedIndexes -Root $root -Maintenance (Join-Path $root 'data/maintenance') -Routing $valhallaDataPath `
+        -Nominatim terrasys-nominatim -Valhalla terrasys-valhalla -Volume $request.volume -Attempts $request.attempts
+    }
+  }
+  else { & (Join-Path $PSScriptRoot "migrate-terrasys.ps1") }
+  if ($RecoveryLease) {
+    # Verify immutable map files again at handoff after any long index work.
+    $expectedKit = Get-Content -Encoding UTF8 -Raw -LiteralPath (Join-Path $RecoveryKit 'kit-info.json') | ConvertFrom-Json
+    if (-not $RecoveryFiles) { throw 'Missing verified recovery manifest.' }
+    foreach ($relative in $RecoveryFiles.Keys) {
+      if ($relative -notlike 'products/tiles/pmtiles/*') { continue }
+      $file = Join-Path $root $relative
+      if (-not (Test-Path -LiteralPath $file -PathType Leaf) -or
+          (Get-FileHash -LiteralPath $file).Hash -ne $RecoveryFiles[$relative].SHA256) {
+        throw "Recovered map changed before publication: $relative"
+      }
+    }
+  }
   if ($NoBuild) {
-    docker compose @profileArguments up -d | Out-Host
+    if ($RecoveryLease) { $noPull += @('--wait','--wait-timeout','300') }
+    docker compose @profileArguments up -d @noPull | Out-Host
   }
   else {
     docker compose @profileArguments up -d --build | Out-Host
   }
   if ($LASTEXITCODE -ne 0) { throw "One or more TerraSys services failed to start." }
+  if ($RecoveryLease) {
+    # Keep recovery resumable if a published endpoint still fails its checks.
+    # The worker starts only after the recovery journal has been released.
+    & (Join-Path $PSScriptRoot 'health-check.ps1') -RecoveryInfo $expectedKit -BaseUrl $recoveryUrl | Out-Host
+    if ($advancedReady) { Remove-Item -LiteralPath $initialIndex -Force }
+    Remove-Item -LiteralPath $offlinePath -Force
+  }
 }
 finally {
   Pop-Location
@@ -306,7 +394,7 @@ finally {
 
 $maintenanceRoot = Join-Path $root "data\maintenance"
 if ($advancedReady -and (Test-Path -LiteralPath $initialIndex -PathType Leaf)) {
-  $request = Get-Content -Raw -LiteralPath $initialIndex | ConvertFrom-Json
+  $request = Get-Content -Encoding UTF8 -Raw -LiteralPath $initialIndex | ConvertFrom-Json
   Register-TerraSysSharedIndexes -Root $root -Maintenance $maintenanceRoot -Routing $valhallaDataPath `
     -Nominatim terrasys-nominatim -Valhalla terrasys-valhalla -Volume $request.volume -Attempts $request.attempts
   Remove-Item -LiteralPath $initialIndex -Force
@@ -319,7 +407,7 @@ if (Test-Path -LiteralPath $stopRequestPath -PathType Leaf) { Remove-Item -Liter
 $workerRunning = $false
 if (Test-Path -LiteralPath $workerStatePath -PathType Leaf) {
   try {
-    $workerState = Get-Content -Raw -LiteralPath $workerStatePath | ConvertFrom-Json
+    $workerState = Get-Content -Encoding UTF8 -Raw -LiteralPath $workerStatePath | ConvertFrom-Json
     $workerPid = [int]$workerState.pid
     $workerCommandLine = $null
     if ($workerPid -gt 0) {
@@ -368,5 +456,8 @@ Write-Host ""
 Write-Host "TerraSys is starting."
 Write-Host "Advanced offline engines: $(if ($advancedReady) { 'enabled' } else { 'not prepared' })"
 Write-Host "Maintenance worker: enabled"
-Write-Host "Map: http://${displayHost}:$httpPort/"
+if ($RecoveryLease) { Write-Host "Map: $recoveryUrl/" }
+else { Write-Host "Map: http://${displayHost}:$httpPort/" }
 Write-Host "Health: run ./terrasys.sh health (Linux) or health-check.cmd (Windows)"
+}
+finally { if ($serviceLock) { $serviceLock.Dispose() } }

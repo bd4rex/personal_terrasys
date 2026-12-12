@@ -41,6 +41,14 @@ jobs:
       - name: Run static test profile
         shell: pwsh
         run: ./tests/run-suite.ps1 -Profile static
+      - name: Validate Windows PowerShell recovery entry points
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          foreach ($script in @('restore-boundaries', 'index-reliability', 'advanced-kit-reliability', 'drill-validation', 'map-boundaries', 'recovery-regressions')) {
+            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File "./tests/$script.ps1"
+            if ($LASTEXITCODE -ne 0) { throw "$script failed on Windows PowerShell." }
+          }
       - name: Validate Linux entry points
         if: runner.os == 'Linux'
         shell: bash

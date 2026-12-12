@@ -1,4 +1,4 @@
-param(
+﻿param(
   [string]$IndexUrl = "https://download.geofabrik.de/index-v1.json"
 )
 
@@ -80,7 +80,7 @@ try {
 }
 catch {
   if (Test-Path -LiteralPath $target -PathType Leaf) {
-    $existing = Get-Content -Raw -LiteralPath $target | ConvertFrom-Json
+    $existing = Get-Content -Encoding UTF8 -Raw -LiteralPath $target | ConvertFrom-Json
     if ([int]$existing.schemaVersion -eq 1 -and @($existing.datasets).Count -ge 500) {
       Write-Warning "Geofabrik is unavailable; preserving the checked-in catalog snapshot at version $($existing.version)."
       return

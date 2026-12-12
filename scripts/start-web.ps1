@@ -2,7 +2,11 @@ $ErrorActionPreference = "Stop"
 
 $root = Split-Path -Parent $PSScriptRoot
 . (Join-Path $PSScriptRoot 'recovery-checks.ps1')
-Assert-TerraSysRestoreComplete $root
+$serviceLock = Enter-TerraSysServiceStart $root
+try {
+if (Test-Path -LiteralPath (Join-Path $root 'data/maintenance/osm-carto-switch.json')) {
+  throw 'A Carto switch needs recovery. Use start-terrasys.ps1 first.'
+}
 if (Test-Path -LiteralPath (Join-Path $root 'data/maintenance/shared-index-switch.json')) {
   throw 'A shared index switch needs recovery. Use start-terrasys.ps1 first.'
 }
@@ -22,6 +26,8 @@ try {
 finally {
   Pop-Location
 }
+}
+finally { $serviceLock.Dispose() }
 
 $httpPortLine = if (Test-Path -LiteralPath $envFile) {
   Get-Content $envFile | Where-Object { $_ -match '^TERRASYS_HTTP_PORT=' } | Select-Object -First 1

@@ -13,9 +13,12 @@ if (-not $Image -and (Test-Path -LiteralPath $envFile -PathType Leaf)) {
   if ($imageLine) { $Image = ([string]$imageLine).Substring(([string]$imageLine).IndexOf('=') + 1).Trim() }
 }
 if (-not $Image) { $Image = $canonicalImage }
-if (-not $Image.EndsWith("@$imageDigest", [StringComparison]::OrdinalIgnoreCase)) {
+. (Join-Path $PSScriptRoot 'offline-kit-support.ps1')
+$localImage = Resolve-TerraSysLocalImage $root $canonicalImage
+if ($Image -ne $localImage -and -not $Image.EndsWith("@$imageDigest", [StringComparison]::OrdinalIgnoreCase)) {
   throw "The OSM Carto repair image must be pinned to the approved digest $imageDigest."
 }
+if ($localImage -ne $canonicalImage) { $Image = $localImage }
 $externalRoot = Join-Path $root "raw\osm\carto\external"
 $externalConfig = Join-Path $root "config\osm-carto\external-data.local.yml"
 $repairScript = Join-Path $root "scripts\osm-carto-repair.sh"

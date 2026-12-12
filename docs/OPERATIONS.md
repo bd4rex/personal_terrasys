@@ -2,6 +2,15 @@
 
 > English | [简体中文](OPERATIONS.zh-CN.md) · Snapshot `2026-08-03T23:12:23+08:00`
 
+## Upgrade notes
+
+Back up personal data first. Use the normal startup procedure to rebuild the API image, apply migration `010_collection_revision` and restart the maintenance worker. Reload the browser to use the matching web client.
+
+- Send the exact `updated_at` value from the last read with each collection update. A missing timestamp returns 428. Stale writes and duplicate names return 409. The editor keeps the draft and lets you compare changes with the latest version.
+- Track directions use the first point. Nearby tracks use the shortest distance to a segment. GPX imports keep track descriptions and report skipped tracks and segments with too few points.
+- Keep one complete region enabled before disabling or deleting others. Regions without a matching Carto input digest use vector tiles until the next rebuild. After an upstream failure the displayed version remains unconfirmed until a successful check.
+- Interrupted downloads release temporary personal archives. Startup removes service-generated ZIP files older than a day only when the filename matches the 32-digit hexadecimal export identifier pattern.
+
 ## Start, stop, and inspect
 
 ```powershell
@@ -103,11 +112,11 @@ The main map always has a local Natural Earth 110m/50m/10m vector overview at zo
 
 Opening the manager is cache-first. The last complete inventory is read from `data\maintenance\resource-inventory-cache.json`, while a single lock-protected refresh thread collects a new local/update inventory. The worker never deletes the last complete snapshot when a job finishes. Available renders from the map catalog and Updates renders from the independent maintenance snapshot, so active progress remains visible during a slow disk scan. The refresh icon starts a fresh inventory and trusted upstream check; the page polls the cached generation and replaces the view when the atomic refresh completes.
 
-The Updates view shows the host worker heartbeat and job state. **Update** queues one resource; each active row shows its queue position or elapsed time, current stage, progress track, attached cancel action, and any throughput the underlying tool can report. Direct downloads show bytes per second plus received/total size. Planetiler builds show tiles per second, generated tile count, and staged output size. Stages without a reliable counter remain labelled as processing and never display an invented speed. Failed jobs expose retry on the same row. The summary strip contains counts only. **Update all** queues only non-heavy items. The automatic-update switch schedules weather every 6 hours and the global region catalog every 7 days; the overview map is present in settings but disabled by default. Shared search/route indexes, map builds, and large knowledge downloads always require an explicit action. A forced refresh asks the trusted source provider for its current replication state and distinguishes upstream updates, local refreshes, missing products, and shared-index rebuilds.
+The Updates view shows the host worker heartbeat and job state. **Update** queues one resource; each active row shows its queue position or elapsed time, current stage, progress track, attached cancel action, and any throughput the underlying tool can report. Direct downloads show bytes per second plus received/total size. Planetiler builds show tiles per second, generated tile count, and staged output size. Stages without a reliable counter remain labelled as processing and never display an invented speed. Failed jobs expose retry on the same row. The summary strip contains counts only. **Update all** queues only non-heavy items. The automatic-update switch schedules weather every 6 hours and the global region catalog every 7 days; the overview map is present in settings but disabled by default. The scheduler excludes map builds, shared indexes and large knowledge downloads. A forced refresh asks the trusted source provider for its current replication state and distinguishes upstream updates, local refreshes, missing products, and shared-index rebuilds.
 
 Local map-pack management supports multi-select verification, update, and protected removal. Each pack also has its own information, verification, manifest export, enable/disable, rebuild, browse, and remove menu. Disable keeps the PMTiles and source files but excludes the pack from MapLibre rendering immediately. It also makes the shared search/route index stale. If the existing index still covers every enabled pack and only contains extra disabled/removed coverage, search and routing remain available while the resource page requires a cleanup rebuild. If any enabled pack is missing from the index, those services are held unavailable until **Search and route shared index** is rebuilt. State is stored in `data\maintenance\map-pack-state.json` and is included in new offline recovery kits.
 
-After a regional build, update, rebuild, removal, enable, or disable changes the active scope, the system automatically queues lightweight weather and nautical derivatives. OSM Carto and shared search/routing remain explicit blue-green heavy rebuilds. The inventory reports coverage per region, so service-level health cannot hide a newly installed package that still needs synchronization.
+After a regional build, update, rebuild, removal or rollback, the worker queues terrain, weather, nautical, Carto and shared-index jobs. Changing a pack's enabled state queues the first three. The inventory identifies any indexes requiring a rebuild.
 
 Regenerable storage is accounted separately as terrain tiles, build temporary files, and the resource-inventory cache. Clear actions use a fixed server-side allowlist. Build temporary files cannot be cleared while maintenance work is queued or running. Legacy `suwan` and `huzhe` combination files, when present, are reported with their independent province replacements.
 
@@ -166,11 +175,15 @@ To add a province, open it under Available and choose **Build**. Mainland builds
 
 ### Map rollback and upgrades
 
-Restart the maintenance worker and rebuild the API image together after this upgrade. The worker reports schema version 4. Older workers cannot accept rollback tasks. Each queued rollback pins the previous manifest digest and checks the source PBF before switching. If a legacy PBF is missing, recover the matching file from backup or rebuild the pack. The worker schedules terrain, weather, nautical, Carto and shared-index updates after a rollback.
+Restart the maintenance worker and rebuild the API image together after this upgrade. The worker reports schema version 5. Rollback requires version 4 or later. Version 5 can also retry the follow-up work for committed builds, updates and removals. Each queued rollback pins the previous manifest digest and checks the source PBF before switching. If a legacy PBF is missing, recover the matching file from backup or rebuild the pack. The worker schedules terrain, weather, nautical, Carto and shared-index updates after a rollback.
 
 Regional manifests now reference sources in `raw/osm/map-versions/<pack>/<sha256>.osm.pbf`. Keep those files with their maps. Existing source paths used by an installed version are migrated before the next replacement. A source archive can use additional disk space when hard links are unavailable.
 
 Shared-index activation publishes both settings in one replacement of `services/.env`. Keep `data/maintenance/shared-index-switch.json` and both sets of data until recovery completes. Normal startup reconciles the pointers against the last committed state. Cancellation during the switch waits for completion.
+
+If a rollback succeeded but scheduling failed, retrying that job queues only the missing work. Select a new target when a legacy job has no digest or its target has expired. Source cleanup protects current, previous, staged and in-use PBF files. Terrain tiles survive a metadata-only refresh. The cache retains up to two grid generations.
+
+Keep the shared-index and Carto switch journals under `data/maintenance` until recovery completes. Finish any interrupted personal or offline restore before starting services or rebuilding indexes. See the [recovery guide](OFFLINE_RECOVERY.md).
 
 ### Rebuild shared search and route indexes
 
@@ -183,10 +196,14 @@ D:\TerraSys\rebuild-shared-indexes.cmd -ConfirmRebuild
 
 The confirmed operation may take many hours, but it no longer rebuilds either production index in place. It creates a resource-limited Valhalla candidate and a separate Nominatim candidate volume while the active map, search, and routing services stay online. The candidates are switched into service only after health and database checks pass. A successful activation keeps one previous version by default and prunes older unmounted candidates. A failed or cancelled build leaves the current version selected. Personal PostGIS data is never replaced.
 
-If a candidate reached validation but a later configuration step failed, resume that exact candidate instead of rebuilding it:
+When an active index exists, the standalone source build writes `terrasys-core-preview` and `prepare-advanced` preserves the published source. Use the confirmed shared rebuild to change coverage.
+
+The build stages its source and manifest under `runtime/index-rebuild/<timestamp>/source`. Publication removes the temporary copies. Resume requires the original `candidate.json`, source, route archive and database volume. The script checks the input maps, hashes and volume labels. If the record is missing or the inputs changed, start a fresh build.
+
+To resume a candidate after a failed configuration step, replace the example timestamp with its directory name.
 
 ```powershell
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File D:\TerraSys\scripts\rebuild-shared-indexes.ps1 -ResumeCandidateId YYYYMMDD-HHMMSS
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File D:\TerraSys\scripts\rebuild-shared-indexes.ps1 -ConfirmRebuild -ResumeCandidateId YYYYMMDD-HHMMSS
 ```
 
 After a verified disconnected recovery kit exists, obsolete rollback indexes can be listed and then removed explicitly:
@@ -196,7 +213,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File D:\TerraSys\scripts\prun
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File D:\TerraSys\scripts\prune-shared-index-versions.ps1 -KeepPrevious 0 -ConfirmPrune
 ```
 
-The pruning script refuses to remove the Nominatim volume or Valhalla directory currently mounted by a container.
+Before pruning, the script checks the recorded version, host configuration, active container mounts and source digest. If they disagree, keep both versions and check Docker Desktop path mapping and service configuration.
 
 The resource task page reports five phases: source snapshot, route candidate, search candidate, validation, and activation. A heavy shared-index task is never automatically retried after failure or a worker restart. Review its log and start a new task explicitly.
 
@@ -337,7 +354,7 @@ Run `start-terrasys.cmd`. It reads `services/.env`, starts PostGIS, synchronizes
 
 The installed PMTiles remains untouched until the staged file passes checks. Remove only `<pack>.staged.pmtiles` and files under `tmp/osmium-<pack>`, then rerun `region-pack.cmd Build -PackId <pack>`. Do not remove the installed `<pack>.pmtiles`.
 
-For a shared search/route rebuild, the active services also remain untouched. The worker removes task-labelled candidate containers and volumes on cancellation. Candidate Valhalla files left under `runtime/index-rebuild/<timestamp>` are build cache and may be removed after confirming there is no active maintenance task. Do not delete the Nominatim volume or routing path named by `services/.env`.
+During a shared search/route rebuild, keep all files referenced by the switch journal until recovery has finished. The worker removes task-labelled candidate containers and volumes on cancellation. Keep the matching `runtime/index-rebuild/<timestamp>` directory until recovery and any planned resume have finished. Do not delete the Nominatim volume or routing path named by `services/.env`.
 
 ### Address search is still building
 

@@ -1,3 +1,76 @@
+function Resolve-TerraSysDockerHostPath([string]$Path) {
+  # Docker Desktop can report the same bind as a host path or a Linux guest
+  # path. Never let GetFullPath resolve an unknown guest path on the current drive.
+  if (-not $Path -or $Path -match '[\r\n]') { throw 'Missing or invalid Docker host path.' }
+  if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
+    $Path = $Path.Replace('\','/')
+    if ($Path -match '^/(?:run/desktop/mnt/host|host_mnt|mnt)/([a-z])(/.*)?$') {
+      $Path = $Matches[1].ToUpperInvariant() + ':/' + ([string]$Matches[2]).TrimStart('/')
+    }
+    if ($Path -notmatch '^(?:[a-z]:/|//[^/]+/[^/]+)') { throw "Unrecognized Docker host path: $Path" }
+  }
+  elseif (-not $Path.StartsWith('/')) { throw "Expected an absolute Docker host path: $Path" }
+  $full = [IO.Path]::GetFullPath($Path)
+  if ($full -eq [IO.Path]::GetPathRoot($full)) { return $full }
+  return $full.TrimEnd([IO.Path]::DirectorySeparatorChar)
+}
+
+function Test-TerraSysDockerHostPath([string]$Expected, [string]$Mounted) {
+  $comparison = if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
+    [StringComparison]::OrdinalIgnoreCase
+  } else { [StringComparison]::Ordinal }
+  return (Resolve-TerraSysDockerHostPath $Expected).Equals((Resolve-TerraSysDockerHostPath $Mounted), $comparison)
+}
+
+function Enter-TerraSysMapScope([string]$Root) {
+  # The API and the maintenance worker both change the enabled map set.
+  # FileShare.None denies competing opens on Windows and uses flock on Unix.
+  $directory = Join-Path $Root 'data/maintenance'
+  New-Item -ItemType Directory -Force -Path $directory | Out-Null
+  $path = Join-Path $directory 'map-scope.lock'
+  for ($tryNumber = 0; ; $tryNumber++) {
+    try { return [IO.File]::Open($path, 'OpenOrCreate', 'ReadWrite', 'None') }
+    catch [IO.IOException] {
+      if ($tryNumber -ge 100) { throw 'Map scope is busy. Retry after the current activation.' }
+      Start-Sleep -Milliseconds 50
+    }
+  }
+}
+
+function Assert-TerraSysRemovalScope {
+  # Recheck at execution as other queued removals can finish before this one.
+  param([string]$Root, [object]$Catalog, [string]$PackId)
+  $tiles = Join-Path $Root 'products/tiles/pmtiles'
+  $settings = Join-Path $Root 'data/maintenance/map-pack-state.json'
+  $disabled = @()
+  if (Test-Path -LiteralPath $settings) {
+    $disabled = @((Get-Content -Encoding UTF8 -Raw -LiteralPath $settings | ConvertFrom-Json).disabledPackIds)
+  }
+  if ($PackId -in $disabled -or -not (Test-Path -LiteralPath (Join-Path $tiles "$PackId.pmtiles") -PathType Leaf) -or
+      -not (Test-Path -LiteralPath (Join-Path $tiles "$PackId.manifest.json") -PathType Leaf)) { return }
+  foreach ($dataset in $Catalog.datasets) {
+    $id = $dataset.id
+    if ($id -eq $PackId -or $id -in $disabled) { continue }
+    if ((Test-Path -LiteralPath (Join-Path $tiles "$id.pmtiles") -PathType Leaf) -and
+        (Test-Path -LiteralPath (Join-Path $tiles "$id.manifest.json") -PathType Leaf) -and
+        -not (Test-Path -LiteralPath (Join-Path $tiles "$id.activation.json"))) { return }
+  }
+  throw 'At least one installed map pack must remain enabled.'
+}
+
+function Write-TerraSysMapCommit {
+  # The wrapper may be killed after the files have changed but before it can
+  # report success. Preserve a second, transaction-bound publication record.
+  param([string]$Root, [string]$PackId, [string]$JobId, [string]$ManifestHash)
+  if (-not $JobId) { return }
+  if ($JobId -notmatch '^[a-z0-9_-]+$') { throw 'Invalid map maintenance job id.' }
+  $logs = Join-Path $Root 'data/maintenance/logs'
+  New-Item -ItemType Directory -Force -Path $logs | Out-Null
+  Write-TerraSysMapJournal (Join-Path $logs "$JobId.region.json") @{
+    jobId=$JobId;packId=$PackId;manifestSha256=$ManifestHash
+  }
+}
+
 # Fixed public filenames are retained for existing clients. The activation journal
 # hides the short multi-file commit from readers and keeps immutable originals for
 # idempotent recovery after exceptions, cancellation, or a host restart.
@@ -55,7 +128,7 @@ function Assert-TerraSysMapVersion {
   foreach ($path in @($ProductPath, $ManifestPath)) {
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Map version file is missing: $path" }
   }
-  $manifest = Get-Content -Raw -LiteralPath $ManifestPath | ConvertFrom-Json
+  $manifest = Get-Content -Encoding UTF8 -Raw -LiteralPath $ManifestPath | ConvertFrom-Json
   if (-not $manifest.details.file) { throw "Map version has no complete rich-detail companion: $ManifestPath" }
   $detailsName = [IO.Path]::GetFileName(([string]$manifest.details.file).Replace('\', '/'))
   $detailPath = Join-Path $ProductRoot $detailsName
@@ -84,7 +157,7 @@ function Restore-TerraSysMapActivation {
   param([string]$ProductRoot, [string]$PackId)
   $paths = Get-TerraSysMapPaths $ProductRoot $PackId
   if (-not (Test-Path -LiteralPath $paths.Journal -PathType Leaf)) { return }
-  $journal = Get-Content -Raw -LiteralPath $paths.Journal | ConvertFrom-Json
+  $journal = Get-Content -Encoding UTF8 -Raw -LiteralPath $paths.Journal | ConvertFrom-Json
   if ($journal.schemaVersion -ne 1 -or $journal.packId -ne $PackId -or $journal.transactionId -notmatch '^[a-f0-9]{32}$' -or $journal.phase -notin @('pending', 'committed')) {
     throw "Map activation journal is invalid; preserve it for recovery: $($paths.Journal)"
   }
@@ -103,6 +176,11 @@ function Restore-TerraSysMapActivation {
       }
       elseif (Test-Path -LiteralPath $destination) { Remove-Item -LiteralPath $destination -Force }
     }
+  }
+  if ($journal.phase -eq 'committed' -and $journal.jobId) {
+    $project = [IO.Path]::GetFullPath((Join-Path $paths.Root '../../..'))
+    $hash = (Get-FileHash -LiteralPath (Join-Path $paths.Root "$PackId.manifest.json")).Hash
+    Write-TerraSysMapCommit $project $PackId $journal.jobId $hash
   }
   # 'committed' is written only after all destination replacements succeed.
   # Never erase diagnostics on recovery failure. Removing the journal publishes
@@ -162,7 +240,7 @@ function Protect-TerraSysMapSources {
   foreach ($name in @($paths.Names[1], $paths.Names[3])) {
     $path = Join-Path $paths.Root $name
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { continue }
-    $manifest = Get-Content -Raw -LiteralPath $path | ConvertFrom-Json
+    $manifest = Get-Content -Encoding UTF8 -Raw -LiteralPath $path | ConvertFrom-Json
     if (-not $manifest.source.file -or (Join-Path $Root $manifest.source.file) -ne $Source) { continue }
     $digest = [string]$manifest.source.sha256
     $match = @($Source, "$Source.previous") | Where-Object {
@@ -188,11 +266,66 @@ function Assert-TerraSysMapSource {
   }
 }
 
+function Enter-TerraSysCartoBuild([string]$Root) {
+  $directory = Join-Path $Root 'data/maintenance'
+  New-Item -ItemType Directory -Force -Path $directory | Out-Null
+  return [IO.File]::Open((Join-Path $directory 'osm-carto-build.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
+}
+
+function Enter-TerraSysMapSourceRead {
+  # Hold this lease from selecting all the manifests until the last PBF read.
+  # Offline copies already hold the per-pack operation lock.
+  param([string]$Root, [switch]$Exclusive)
+  $directory = Join-Path $Root 'data/maintenance'
+  New-Item -ItemType Directory -Force -Path $directory | Out-Null
+  $file = Join-Path $directory 'map-source-retention.lock'
+  $sharing = if ($Exclusive) { [IO.FileShare]::None } else { [IO.FileShare]::ReadWrite }
+  return [IO.File]::Open($file, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, $sharing)
+}
+
+function Remove-TerraSysUnusedMapSources {
+  # Caller holds the pack lock. Only archives belonging to this pack are
+  # eligible. History records are audit metadata, offline kits own their copies.
+  param([string]$ProductRoot, [string]$PackId)
+  $paths = Get-TerraSysMapPaths $ProductRoot $PackId
+  if (Test-Path -LiteralPath $paths.Journal) { return }
+  $project = [IO.Path]::GetFullPath((Join-Path $paths.Root '../../..'))
+  $directory = $project
+  foreach ($segment in @('raw', 'osm', 'map-versions', $PackId)) {
+    $directory = Join-Path $directory $segment
+    if (-not (Test-Path -LiteralPath $directory -PathType Container)) { return }
+    if ((Get-Item -LiteralPath $directory -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { return }
+  }
+  try { $lease = Enter-TerraSysMapSourceRead $project -Exclusive }
+  catch [IO.IOException] { return } # A derivative still needs an older source.
+  try {
+    $keep = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($stem in @($PackId, "$PackId.previous", "$PackId.staged")) {
+      $path = Join-Path $paths.Root "$stem.manifest.json"
+      if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+        if ($stem -eq $PackId -or (Test-Path -LiteralPath (Join-Path $paths.Root "$stem.pmtiles"))) { return }
+        continue
+      }
+      $manifest = Get-Content -Encoding UTF8 -Raw -LiteralPath $path | ConvertFrom-Json
+      if ($manifest.source.sha256 -notmatch '^[a-f0-9]{64}$' -or -not $manifest.source.file) { return }
+      [void]$keep.Add("$($manifest.source.sha256).osm.pbf")
+      [void]$keep.Add([IO.Path]::GetFileName(([string]$manifest.source.file).Replace('\', '/')))
+    }
+    foreach ($archive in Get-ChildItem -LiteralPath $directory -File -Filter '*.osm.pbf') {
+      if ($archive.Name -cnotmatch '^[a-f0-9]{64}\.osm\.pbf$' -or $keep.Contains($archive.Name) -or
+          ($archive.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
+      Remove-Item -LiteralPath $archive.FullName -Force
+    }
+  }
+  finally { $lease.Dispose() }
+}
+
 function Invoke-TerraSysMapActivation {
   # Caller holds the pack lock throughout candidate validation and activation.
-  param([string]$ProductRoot, [string]$PackId, [string]$CandidateProduct = '', [string]$CandidateManifest = '', [switch]$Rollback, [string]$TargetManifestSha256 = '')
+  param([string]$ProductRoot, [string]$PackId, [string]$CandidateProduct = '', [string]$CandidateManifest = '', [switch]$Rollback, [string]$TargetManifestSha256 = '', [string]$MaintenanceJobId = '')
   $paths = Get-TerraSysMapPaths $ProductRoot $PackId
   Restore-TerraSysMapActivation $ProductRoot $PackId
+  if ($MaintenanceJobId -and $MaintenanceJobId -notmatch '^[a-z0-9_-]+$') { throw 'Invalid map maintenance job id.' }
   $currentProduct = Join-Path $paths.Root $paths.Names[0]
   $currentManifest = Join-Path $paths.Root $paths.Names[1]
   $previousProduct = Join-Path $paths.Root $paths.Names[2]
@@ -214,48 +347,61 @@ function Invoke-TerraSysMapActivation {
     $candidate = Assert-TerraSysMapVersion $paths.Root $CandidateProduct $CandidateManifest
     Assert-TerraSysMapSource $paths.Root $candidate
     if ((Test-Path -LiteralPath $currentProduct -PathType Leaf) -and (Test-Path -LiteralPath $currentManifest -PathType Leaf)) {
-      try { $current = Assert-TerraSysMapVersion $paths.Root $currentProduct $currentManifest }
-      catch { Write-Warning "The existing map version is incomplete; retaining its earlier rollback version." }
+      try {
+        $current = Assert-TerraSysMapVersion $paths.Root $currentProduct $currentManifest
+        Assert-TerraSysMapSource $paths.Root $current
+      }
+      catch {
+        $current = $null
+        Write-Warning "The existing map version is incomplete; retaining its earlier rollback version. $($_.Exception.Message)"
+      }
     }
   }
-  $transactionId = [Guid]::NewGuid().ToString('N')
-  $transactionRoot = Join-Path $paths.Root ".$PackId.activation-$transactionId"
-  New-Item -ItemType Directory -Path $transactionRoot | Out-Null
-  $originalFiles = @()
-  foreach ($name in $paths.Names) {
-    $source = Join-Path $paths.Root $name
-    $exists = Test-Path -LiteralPath $source -PathType Leaf
-    if ($exists) { Copy-TerraSysMapSnapshot -Source $source -Destination (Join-Path $transactionRoot $name) }
-    $originalFiles += [ordered]@{ name = $name; existed = $exists }
-  }
-  $journal = [ordered]@{ schemaVersion = 1; packId = $PackId; transactionId = $transactionId; phase = 'pending'; originalFiles = $originalFiles }
-  Write-TerraSysMapJournal -Path $paths.Journal -Journal $journal
+  $project = [IO.Path]::GetFullPath((Join-Path $paths.Root '../../..'))
+  $scopeLease = Enter-TerraSysMapScope $project
   try {
-    if ($Rollback) {
-      Set-TerraSysMapFile (Join-Path $transactionRoot $paths.Names[2]) $currentProduct $transactionId
-      Set-TerraSysMapFile (Join-Path $transactionRoot $paths.Names[3]) $currentManifest $transactionId
-      Set-TerraSysMapFile (Join-Path $transactionRoot $paths.Names[0]) $previousProduct $transactionId
-      Set-TerraSysMapFile (Join-Path $transactionRoot $paths.Names[1]) $previousManifest $transactionId
+    $transactionId = [Guid]::NewGuid().ToString('N')
+    $transactionRoot = Join-Path $paths.Root ".$PackId.activation-$transactionId"
+    New-Item -ItemType Directory -Path $transactionRoot | Out-Null
+    $originalFiles = @()
+    foreach ($name in $paths.Names) {
+      $source = Join-Path $paths.Root $name
+      $exists = Test-Path -LiteralPath $source -PathType Leaf
+      if ($exists) { Copy-TerraSysMapSnapshot -Source $source -Destination (Join-Path $transactionRoot $name) }
+      $originalFiles += [ordered]@{ name = $name; existed = $exists }
     }
-    else {
-      $unchanged = $current -and $current.product.sha256 -eq $candidate.product.sha256 -and $current.details.sha256 -eq $candidate.details.sha256 -and $current.source.sha256 -eq $candidate.source.sha256
-      if ($current -and -not $unchanged) {
+    $journal = [ordered]@{ schemaVersion = 1; packId = $PackId; jobId = $MaintenanceJobId; transactionId = $transactionId; phase = 'pending'; originalFiles = $originalFiles }
+    Write-TerraSysMapJournal -Path $paths.Journal -Journal $journal
+    try {
+      if ($Rollback) {
+        Set-TerraSysMapFile (Join-Path $transactionRoot $paths.Names[2]) $currentProduct $transactionId
+        Set-TerraSysMapFile (Join-Path $transactionRoot $paths.Names[3]) $currentManifest $transactionId
         Set-TerraSysMapFile (Join-Path $transactionRoot $paths.Names[0]) $previousProduct $transactionId
         Set-TerraSysMapFile (Join-Path $transactionRoot $paths.Names[1]) $previousManifest $transactionId
       }
-      Set-TerraSysMapFile $CandidateProduct $currentProduct $transactionId
-      Set-TerraSysMapFile $CandidateManifest $currentManifest $transactionId
+      else {
+        $unchanged = $current -and $current.product.sha256 -eq $candidate.product.sha256 -and $current.details.sha256 -eq $candidate.details.sha256 -and $current.source.sha256 -eq $candidate.source.sha256
+        if ($current -and -not $unchanged) {
+          Set-TerraSysMapFile (Join-Path $transactionRoot $paths.Names[0]) $previousProduct $transactionId
+          Set-TerraSysMapFile (Join-Path $transactionRoot $paths.Names[1]) $previousManifest $transactionId
+        }
+        Set-TerraSysMapFile $CandidateProduct $currentProduct $transactionId
+        Set-TerraSysMapFile $CandidateManifest $currentManifest $transactionId
+      }
+      $journal.phase = 'committed'
+      Write-TerraSysMapJournal -Path $paths.Journal -Journal $journal
     }
-    $journal.phase = 'committed'
-    Write-TerraSysMapJournal -Path $paths.Journal -Journal $journal
+    catch {
+      $activationError = $_
+      try { Restore-TerraSysMapActivation $ProductRoot $PackId }
+      catch { throw "Map activation failed and recovery must be retried before use. Journal: $($paths.Journal). $($_.Exception.Message)" }
+      throw $activationError
+    }
+    Restore-TerraSysMapActivation $ProductRoot $PackId
   }
-  catch {
-    $activationError = $_
-    try { Restore-TerraSysMapActivation $ProductRoot $PackId }
-    catch { throw "Map activation failed and recovery must be retried before use. Journal: $($paths.Journal). $($_.Exception.Message)" }
-    throw $activationError
-  }
-  Restore-TerraSysMapActivation $ProductRoot $PackId
+  finally { $scopeLease.Dispose() }
+  try { Remove-TerraSysUnusedMapSources $paths.Root $PackId }
+  catch { Write-Warning "Map activation succeeded. Unused PBF cleanup deferred: $($_.Exception.Message)" }
 }
 
 function Remove-TerraSysUnusedMapDetails {
@@ -266,7 +412,7 @@ function Remove-TerraSysUnusedMapDetails {
   foreach ($name in @($paths.Names[1], $paths.Names[3])) {
     $manifestPath = Join-Path $paths.Root $name
     if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) { continue }
-    $manifest = Get-Content -Raw -LiteralPath $manifestPath | ConvertFrom-Json
+    $manifest = Get-Content -Encoding UTF8 -Raw -LiteralPath $manifestPath | ConvertFrom-Json
     if ($manifest.details.file) { [void]$referenced.Add([IO.Path]::GetFileName(([string]$manifest.details.file).Replace('\', '/'))) }
   }
   Get-ChildItem -LiteralPath $paths.Root -Filter "$PackId.details.*.pmtiles" -File |

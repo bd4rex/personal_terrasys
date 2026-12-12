@@ -1,5 +1,6 @@
 param(
-  [string]$OutputId = "terrasys-core"
+  [ValidatePattern('^[a-z0-9][a-z0-9_-]*$')][string]$OutputId = "terrasys-core",
+  [ValidatePattern('^\d{8}-\d{6}$')][string]$CandidateId
 )
 
 $ErrorActionPreference = "Stop"
@@ -9,16 +10,24 @@ $catalog = Get-TerraSysExpandedCatalog -Root $root
 $packStatePath = Join-Path $root "data\maintenance\map-pack-state.json"
 $disabledPackIds = @()
 if (Test-Path -LiteralPath $packStatePath -PathType Leaf) {
-  $packState = Get-Content -Raw -LiteralPath $packStatePath | ConvertFrom-Json
+  $packState = Get-Content -Encoding UTF8 -Raw -LiteralPath $packStatePath | ConvertFrom-Json
   $disabledPackIds = @($packState.disabledPackIds | ForEach-Object { [string]$_ })
 }
 $osmiumImage = "terrasys-osmium:1"
-$outputDirectory = Join-Path $root "raw\osm\china"
+if (-not $CandidateId -and $OutputId -eq 'terrasys-core' -and
+    (Test-Path -LiteralPath (Join-Path $root 'data/maintenance/shared-index-state.json'))) {
+  # This standalone command still builds the requested source, without
+  # replacing files owned by a running index.
+  $OutputId = 'terrasys-core-preview'
+  Write-Host 'Writing a preview. Publish a new source via rebuild-shared-indexes -ConfirmRebuild.'
+}
+$outputRelative = if ($CandidateId) { "runtime/index-rebuild/$CandidateId/source" } else { 'raw/osm/china' }
+$outputDirectory = Join-Path $root $outputRelative
 $output = Join-Path $outputDirectory "$OutputId-latest.osm.pbf"
 $staged = Join-Path $outputDirectory "$OutputId-staged.osm.pbf"
 $merged = Join-Path $outputDirectory "$OutputId-merged.osm.pbf"
 $manifestPath = Join-Path $outputDirectory "$OutputId.manifest.json"
-$statePath = Join-Path $outputDirectory "china.state.txt"
+$statePath = Join-Path $root "raw/osm/china/china.state.txt"
 $utf8NoBom = New-Object Text.UTF8Encoding($false)
 
 function Assert-NativeSuccess([string]$Operation) {
@@ -31,6 +40,9 @@ if (-not (docker image ls -q $osmiumImage)) {
   Assert-NativeSuccess "Building the Osmium image"
 }
 
+. (Join-Path $PSScriptRoot 'map-version-utils.ps1')
+$sourceLease = Enter-TerraSysMapSourceRead $root
+try {
 $inputs = @()
 $skippedCount = 0
 foreach ($dataset in @($catalog.datasets)) {
@@ -49,7 +61,7 @@ foreach ($dataset in @($catalog.datasets)) {
   if ($productExists -ne $manifestExists) {
     throw "Regional pack $($dataset.id) is partially installed; both PMTiles and manifest are required."
   }
-  $packManifest = Get-Content -Raw -LiteralPath $packManifestPath | ConvertFrom-Json
+  $packManifest = Get-Content -Encoding UTF8 -Raw -LiteralPath $packManifestPath | ConvertFrom-Json
   $sourceRelative = ([string]$packManifest.source.file).Replace('/', '\')
   $sourcePath = Join-Path $root $sourceRelative
   if (-not (Test-Path -LiteralPath $sourcePath -PathType Leaf)) {
@@ -86,23 +98,26 @@ $containerInputs = @($inputs | ForEach-Object { "/data/$($_.relativePath)" })
 $snapshotTime = [DateTime]::UtcNow.AddYears(10).ToString("yyyy-MM-ddTHH:mm:ssZ")
 
 try {
-  Write-Host "Merging $($inputs.Count) verified regional sources into $OutputId..."
-  docker run --rm -v "${root}:/data" $osmiumImage merge @containerInputs `
-    -o "/data/raw/osm/china/$OutputId-merged.osm.pbf"
-  Assert-NativeSuccess "Merging the capability source"
+  $snapshotInput = $containerInputs[0]
+  if ($containerInputs.Count -gt 1) {
+    Write-Host "Merging $($inputs.Count) verified regional sources into $OutputId..."
+    $snapshotInput = "/data/$outputRelative/$OutputId-merged.osm.pbf"
+    docker run --rm -v "${root}:/data" $osmiumImage merge @containerInputs -o $snapshotInput
+    Assert-NativeSuccess "Merging the capability source"
+  }
 
   Write-Host "Deduplicating overlapping regional boundaries..."
   docker run --rm -v "${root}:/data" $osmiumImage time-filter -F pbf `
-    "/data/raw/osm/china/$OutputId-merged.osm.pbf" $snapshotTime `
-    -o "/data/raw/osm/china/$OutputId-staged.osm.pbf" --overwrite
+    $snapshotInput $snapshotTime `
+    -o "/data/$outputRelative/$OutputId-staged.osm.pbf" --overwrite
   Assert-NativeSuccess "Deduplicating the capability source"
 
-  docker run --rm -v "${root}:/data" $osmiumImage fileinfo -e "/data/raw/osm/china/$OutputId-staged.osm.pbf" | Out-Host
+  docker run --rm -v "${root}:/data" $osmiumImage fileinfo -e "/data/$outputRelative/$OutputId-staged.osm.pbf" | Out-Host
   Assert-NativeSuccess "Reading capability-source metadata"
 
   $savedErrorAction = $ErrorActionPreference
   $ErrorActionPreference = "Continue"
-  $referenceCheck = docker run --rm -v "${root}:/data" $osmiumImage check-refs "/data/raw/osm/china/$OutputId-staged.osm.pbf" 2>&1
+  $referenceCheck = docker run --rm -v "${root}:/data" $osmiumImage check-refs "/data/$outputRelative/$OutputId-staged.osm.pbf" 2>&1
   $referenceExitCode = $LASTEXITCODE
   $ErrorActionPreference = $savedErrorAction
   $referenceLines = @($referenceCheck | ForEach-Object { "$_" })
@@ -163,3 +178,5 @@ finally {
 }
 
 Get-Item -LiteralPath $output, $manifestPath | Select-Object FullName, Length, LastWriteTime
+}
+finally { $sourceLease.Dispose() }
