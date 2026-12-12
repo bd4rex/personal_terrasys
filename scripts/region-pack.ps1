@@ -3,6 +3,7 @@ param(
   [string]$Action = "List",
   [string]$PackId = "",
   [switch]$ConfirmRemove,
+  [string]$TargetManifestSha256 = "",
   [string]$MaintenanceJobId = ""
 )
 
@@ -93,10 +94,10 @@ if ($Action -eq "Rollback") {
   $operationLock = Enter-TerraSysMapLock -ProductRoot $productRoot -PackId $PackId
   try {
     Restore-TerraSysMapActivation -ProductRoot $productRoot -PackId $PackId
-    Invoke-TerraSysMapActivation -ProductRoot $productRoot -PackId $PackId -Rollback
+    Invoke-TerraSysMapActivation -ProductRoot $productRoot -PackId $PackId -Rollback -TargetManifestSha256 $TargetManifestSha256
   }
   finally { $operationLock.Dispose() }
-  Write-Host "$PackId current and previous complete map versions were swapped."
+  Write-Host "$PackId rollback target is active."
   exit 0
 }
 
@@ -167,6 +168,7 @@ $results = foreach ($pack in $packs) {
       $detailsInfo.Length -eq [int64]$manifest.details.bytes -and
       [Text.Encoding]::ASCII.GetString($header) -eq "PMTiles"
     if ($Action -eq "Verify") {
+      Assert-TerraSysMapSource (Split-Path -Parent $product) $manifest
       $verified = $verified -and
         (Get-FileHash -Algorithm SHA256 -LiteralPath $product).Hash.ToLowerInvariant() -eq
           ([string]$manifest.product.sha256).ToLowerInvariant() -and

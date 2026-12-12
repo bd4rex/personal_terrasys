@@ -16,8 +16,7 @@ $pack = @($catalog.datasets) | Where-Object { $_.id -eq $PackId } | Select-Objec
 if (-not $pack) { throw "Unknown region pack: $PackId" }
 
 $planetilerImage = Get-TerraSysToolImage -Root $root -Name planetiler
-$sourceRelative = ([string]$pack.sourceFile).Replace('/', '\')
-$source = Join-Path $root $sourceRelative
+
 $schema = Join-Path $root "config\planetiler\poi-details.yml"
 $outputRoot = Join-Path $root "products\tiles\pmtiles"
 if (-not $ManifestPath) { $ManifestPath = Join-Path $outputRoot "$PackId.manifest.json" }
@@ -43,12 +42,14 @@ function Assert-Pmtiles([string]$Path) {
   }
 }
 
+$manifest = Get-Content -Raw -LiteralPath $manifestPath | ConvertFrom-Json
+$sourceRelative = [string]$manifest.source.file
+$source = Join-Path $root $sourceRelative
 foreach ($required in @($source, $schema, $manifestPath)) {
   if (-not (Test-Path -LiteralPath $required -PathType Leaf)) { throw "Required detail-build input is missing: $required" }
 }
 if (-not (Get-Command docker -ErrorAction SilentlyContinue)) { throw "Docker was not found on PATH." }
 
-$manifest = Get-Content -Raw -LiteralPath $manifestPath | ConvertFrom-Json
 $sourceHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $source).Hash.ToLowerInvariant()
 if (([string]$manifest.source.sha256).ToLowerInvariant() -ne $sourceHash) {
   throw "$PackId source no longer matches its basemap manifest; rebuild the basemap before details."
@@ -60,7 +61,22 @@ $createdFinal = $false
 $manifestUpdated = $false
 
 try {
-  if (-not (Test-Path -LiteralPath $final -PathType Leaf)) {
+  $trusted = $false
+  foreach ($prior in @($manifestPath, (Join-Path $outputRoot "$PackId.manifest.json"), (Join-Path $outputRoot "$PackId.previous.manifest.json"))) {
+    if (-not (Test-Path -LiteralPath $prior -PathType Leaf)) { continue }
+    $known = Get-Content -Raw -LiteralPath $prior | ConvertFrom-Json
+    if ($known.source.sha256 -ne $sourceHash -or $known.details.schemaSha256 -ne $schemaHash) { continue }
+    $leaf = [IO.Path]::GetFileName([string]$known.details.file)
+    if ($leaf -notlike "$PackId.details.*.pmtiles") { continue }
+    $existing = Join-Path $outputRoot $leaf
+    if ((Test-Path -LiteralPath $existing -PathType Leaf) -and (Get-FileHash -LiteralPath $existing).Hash -eq $known.details.sha256) {
+      $fileName = $leaf
+      $final = $existing
+      $trusted = $true
+      break
+    }
+  }
+  if (-not $trusted) {
     Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue
     $bounds = (@($pack.bounds) -join ',')
     Write-Host "DETAIL_STAGE 1/3 BUILD $PackId"
@@ -79,7 +95,11 @@ try {
       --force=true
     Assert-NativeSuccess "Building $PackId rich-detail PMTiles"
     Assert-Pmtiles $staged
-    Move-Item -LiteralPath $staged -Destination $final -Force
+    if (Test-Path -LiteralPath $final) {
+      $fileName = "$PackId.details.$([guid]::NewGuid().ToString('N')).pmtiles"
+      $final = Join-Path $outputRoot $fileName
+    }
+    Move-Item -LiteralPath $staged -Destination $final
     $createdFinal = $true
   }
 

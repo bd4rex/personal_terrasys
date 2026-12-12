@@ -12,6 +12,8 @@ param(
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 . (Join-Path $PSScriptRoot "catalog-utils.ps1")
+. (Join-Path $PSScriptRoot "shared-index-support.ps1")
+$switchJournal = Join-Path $root "data/maintenance/shared-index-switch.json"
 $services = Join-Path $root "services"
 $compose = Join-Path $services "docker-compose.yml"
 $envFile = Join-Path $services ".env"
@@ -61,23 +63,6 @@ function Read-DotEnv {
     if ($line -match '^\s*([A-Za-z_][A-Za-z0-9_]*)=(.*)$') { $values[$matches[1]] = $matches[2] }
   }
   return $values
-}
-
-function Set-DotEnvValue([string]$Name, [string]$Value) {
-  $lines = [Collections.Generic.List[string]]::new()
-  if (Test-Path -LiteralPath $envFile -PathType Leaf) {
-    foreach ($line in Get-Content -LiteralPath $envFile) { $lines.Add([string]$line) }
-  }
-  $updated = $false
-  for ($index = 0; $index -lt $lines.Count; $index++) {
-    if ($lines[$index] -match "^\s*$([regex]::Escape($Name))=") {
-      $lines[$index] = "$Name=$Value"
-      $updated = $true
-      break
-    }
-  }
-  if (-not $updated) { $lines.Add("$Name=$Value") }
-  [IO.File]::WriteAllLines($envFile, $lines, $utf8)
 }
 
 function Invoke-Compose([string[]]$Arguments, [string]$Operation) {
@@ -206,8 +191,7 @@ function Remove-CandidateContainers {
 
 function Restore-ActivePointers {
   if (-not $previousNominatimVolume -or -not $previousRoutingPath) { return }
-  Set-DotEnvValue "NOMINATIM_VOLUME_NAME" $previousNominatimVolume
-  Set-DotEnvValue "VALHALLA_DATA_PATH" ($previousRoutingPath -replace '\\', '/')
+  Set-TerraSysIndexPointers $envFile $previousNominatimVolume $previousRoutingPath
   Invoke-Compose @("up", "-d", "--force-recreate", "nominatim", "valhalla") "Restoring the previous shared indexes"
   Wait-Healthy "terrasys-nominatim" 20
   Wait-Healthy "terrasys-valhalla" 20
@@ -242,6 +226,7 @@ if (-not (Get-Command docker -ErrorAction SilentlyContinue)) { throw "Docker is 
 docker info *> $null
 Assert-NativeSuccess "Checking Docker"
 
+Repair-TerraSysIndexSwitch -Root $root -ReconcileServices
 New-Item -ItemType Directory -Force -Path $audit, $routingVersions, (Split-Path -Parent $statePath) | Out-Null
 if ($MaintenanceJobId) { [IO.File]::WriteAllText((Join-Path $audit "maintenance-job-id.txt"), $MaintenanceJobId, $utf8) }
 
@@ -382,8 +367,13 @@ try {
   docker rm -f $candidateNominatimContainer | Out-Null
   Move-Item -LiteralPath $candidateRouting -Destination $candidateRoutingFinal
   $routingPromoted = $true
-  Set-DotEnvValue "NOMINATIM_VOLUME_NAME" $candidateNominatimVolume
-  Set-DotEnvValue "VALHALLA_DATA_PATH" ($candidateRoutingFinal -replace '\\', '/')
+  $switchId = [guid]::NewGuid().ToString('N')
+  $switchRecord = @{
+    schemaVersion = 1; id = $switchId; pid = $PID; jobId = $MaintenanceJobId; previous = $report.previous
+    next = @{ nominatimVolume = $candidateNominatimVolume; valhallaPath = $candidateRoutingFinal }
+  }
+  Write-TerraSysMapJournal $switchJournal $switchRecord
+  Set-TerraSysIndexPointers $envFile $candidateNominatimVolume $candidateRoutingFinal
   $switchStarted = Get-Date
   Invoke-Compose @("up", "-d", "--force-recreate", "nominatim", "valhalla") "Activating the validated shared indexes"
   Wait-Healthy "terrasys-nominatim" 20
@@ -396,8 +386,9 @@ try {
   $report.switched = $true
   $report.switchSeconds = [math]::Round(((Get-Date) - $switchStarted).TotalSeconds, 1)
   $report.active = [ordered]@{ nominatimVolume = $candidateNominatimVolume; valhallaPath = $candidateRoutingFinal }
-  $report.success = $true
   $state = [ordered]@{
+    switchId = $switchId
+    jobId = $MaintenanceJobId
     schemaVersion = 1
     strategy = "blue-green"
     status = "active"
@@ -410,15 +401,20 @@ try {
     lastBuildMapAvailable = $true
     switchSeconds = $report.switchSeconds
   }
-  [IO.File]::WriteAllText($statePath, ($state | ConvertTo-Json -Depth 6), $utf8)
+  Write-TerraSysMapJournal $statePath $state
+  $report.success = $true
+  Remove-Item -LiteralPath $switchJournal -Force -ErrorAction SilentlyContinue
   Write-Host "Candidate indexes are active. The old versions are retained for rollback."
 }
 catch {
   $report.error = $_.Exception.Message
-  Write-Warning "Candidate rebuild failed. The previously active map indexes remain selected."
+  Write-Warning "Candidate rebuild failed. Checking previous index pointers."
   Remove-CandidateContainers
   if ($report.switched -or $routingPromoted) {
-    try { Restore-ActivePointers }
+    try {
+      Restore-ActivePointers
+      Remove-Item -LiteralPath $switchJournal -Force -ErrorAction SilentlyContinue
+    }
     catch { Write-Warning "Automatic pointer rollback also failed: $($_.Exception.Message)" }
   }
   throw

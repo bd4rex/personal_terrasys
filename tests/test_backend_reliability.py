@@ -10,7 +10,9 @@ import sys
 import tempfile
 import unittest
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from threading import Barrier, Event
 from datetime import datetime
 from io import BytesIO
 from pathlib import Path
@@ -206,6 +208,114 @@ class IsolatedApiTests(IsolatedApiModule):
             self.assertFalse(state["installed"])
 
 
+class RecoveryRegressionTests(IsolatedApiModule):
+    def test_terrain_miss_and_positive_tiles_expire_with_manifest(self):
+        api = self.api
+        base = Path(self.directory.name) / "grid"
+        base.mkdir()
+        grid = base / "N31E120.hgt"
+        tile = "/terrain/12/3418/1668.png"
+        point = "/elevation?longitude=120.45&latitude=31.65"
+        with patch.object(api, "ELEVATION_ROOT", base), self._client() as client:
+            self.assertEqual(client.get(point).status_code, 404)
+            self.assertEqual(client.get(tile).status_code, 200)
+            for height in (123, 456):
+                grid.write_bytes(height.to_bytes(2, "big") * (1201 * 1201))
+                api.write_json_file(base / "elevation.manifest.json", {"revision": str(height) * height})
+                self.assertEqual(client.get(point).json()["elevation_m"], height)
+                response = client.get(tile)
+                self.assertEqual(response.headers["cache-control"], "no-cache")
+                pixel = Image.open(BytesIO(response.content)).getpixel((128, 128))
+                self.assertEqual(pixel[0] * 256 + pixel[1] - 32768, height)
+
+    @contextmanager
+    def _client(self):
+        client = TestClient(self.api.app)
+        try:
+            yield client
+        finally:
+            client.close()
+
+    def test_profile_preserves_full_distance_on_a_zigzag(self):
+        points = [[118 + (i % 2) * .0001, 32 + (i // 2) * .0001] for i in range(201)]
+        total = sum(self.api.haversine_meters(a, b) for a, b in zip(points, points[1:]))
+        with patch.object(self.api, "elevation_at", return_value=None):
+            samples = self.api.route_profile(points)
+        self.assertLess(len(samples), len(points))
+        self.assertAlmostEqual(samples[-1]["distance_m"], total, places=1)
+        self.assertIsNone(samples[-1]["elevation_m"])
+
+    def test_concurrent_rollback_pins_one_target_and_job(self):
+        api = self.api
+        root = Path(self.directory.name) / "rollback"
+        root.mkdir()
+        target = root / "demo.previous.manifest.json"
+        target.write_text("{}", encoding="utf8")
+        barrier = Barrier(4)
+        def submit(_):
+            barrier.wait(timeout=5)
+            return api.create_maintenance_job(api.MaintenanceJobInput(resourceId="demo", action="rollback"))
+        with (
+            patch.object(api, "MAINTENANCE_ROOT", root),
+            patch.object(api, "MAP_PACK_ROOT", root),
+            patch.object(api, "map_catalog", return_value={}),
+            patch.object(api, "map_pack_state_for_id", return_value={"installed": True, "rollbackReady": True}),
+            patch.object(api, "maintenance_worker_state", return_value={"online": True, "schemaVersion": 4}),
+            ThreadPoolExecutor(4) as workers,
+        ):
+            jobs = list(workers.map(submit, range(4)))
+            self.assertEqual(len({job["id"] for job in jobs}), 1)
+            self.assertEqual(len(api.maintenance_jobs()), 1)
+            self.assertEqual(jobs[0]["targetManifestSha256"], api.sha256_file(target))
+
+    def test_pending_upstream_refresh_survives_local_scan(self):
+        api = self.api
+        entered, release, finished = Event(), Event(), Event()
+        modes = []
+        def build(check_upstream=False):
+            modes.append(check_upstream)
+            entered.set()
+            release.wait(5)
+            if check_upstream:
+                finished.set()
+            return {"resourceRevision": "stable"}
+        with patch.object(api, "build_resource_inventory", side_effect=build), patch.object(api, "resource_inventory_revision", return_value="stable"):
+            api.schedule_resource_inventory_refresh(False)
+            self.assertTrue(entered.wait(3))
+            api.schedule_resource_inventory_refresh(True)
+            api.schedule_resource_inventory_refresh(True)
+            release.set()
+            self.assertTrue(finished.wait(3))
+            self.assertTrue(api.RESOURCE_INVENTORY_REFRESH_LOCK.acquire(timeout=3))
+            api.RESOURCE_INVENTORY_REFRESH_LOCK.release()
+            self.assertEqual(modes, [False, True])
+
+    def test_recovered_index_requires_verified_record_and_matches_inputs(self):
+        api = self.api
+        root = Path(self.directory.name) / "indexes"
+        state = root / "shared-index-state.json"
+        inputs = [{"id": "demo", "sha256": "abc"}]
+        api.write_json_file(root / "demo.manifest.json", {"source": {"sha256": "abc"}})
+        (root / "demo.pmtiles").write_bytes(b"PMTiles-fixture")
+        catalog = {"datasets": [{"id": "demo", "url": "/tiles/demo.pmtiles", "manifestUrl": "/tiles/demo.manifest.json"}]}
+        with (
+            patch.object(api, "MAP_PACK_ROOT", root), patch.object(api, "SHARED_INDEX_STATE_PATH", state),
+            patch.object(api, "map_catalog", return_value=catalog),
+            patch.object(api, "capability_manifest", return_value={"inputs": inputs}),
+            patch.object(api, "upstream_available", return_value=True),
+            patch.object(api, "nominatim_search", return_value=[{"name": "demo"}]),
+            patch.object(api, "upstream_json", return_value={"trip": {"legs": [{"shape": [[118, 32], [118.1, 32]]}]}}),
+            self._client() as client,
+        ):
+            def statuses():
+                locations = [{"longitude": lon, "latitude": 32} for lon in (118, 118.1)]
+                return client.get("/geocode?q=example").status_code, client.post("/route", json={"locations": locations}).status_code
+            self.assertEqual(statuses(), (503, 503))
+            api.write_json_file(state, {"strategy": "blue-green", "status": "active", "lastBuildMapAvailable": True,
+                                        "active": {"nominatimVolume": "new", "valhallaPath": "local"}, "inputs": inputs})
+            self.assertEqual(statuses(), (200, 200))
+
+
 class MediaTests(IsolatedApiModule):
     def setUp(self):
         root = Path(self.directory.name) / self._testMethodName
@@ -263,6 +373,19 @@ class MediaTests(IsolatedApiModule):
 
     def upload(self, name="fixture.png"):
         return self.client.post("/media?place_id=p", files={"file": (name, self.content, "image/png")})
+
+    def test_failed_upload_commit_leaves_retryable_intent_and_respects_shared_content(self):
+        for shared in (False, True):
+            if shared:
+                self.assertEqual(self.upload().status_code, 201)
+            self.block_commit = True
+            self.assertEqual(self.upload().status_code, 500)
+            self.block_commit = False
+            receipts = self.api.MAINTENANCE_ROOT / "media-cleanup"
+            self.assertEqual(len(list(receipts.glob("*.json"))), 1)
+            self.api.retry_media_cleanup()
+            self.assertEqual(len(list(self.api.MEDIA_ROOT.rglob("*.png"))), int(shared))
+            self.assertEqual(list(receipts.glob("*.json")), [])
 
     def test_owner_delete_and_failed_commit_keep_photos(self):
         self.assertEqual(self.upload().status_code, 201)
@@ -389,6 +512,22 @@ class PostgisReliabilityTests(IsolatedApiModule):
         patcher = patch.object(self.api, "pool", Pool())
         patcher.start()
         self.addCleanup(patcher.stop)
+
+    def test_metadata_only_edit_preserves_exact_point_and_explicit_move_still_works(self):
+        place = self.api.create_place(self.api.PlaceInput(name="A", longitude=118.895741238, latitude=32.052721912))
+        def coords():
+            return self.connection.execute(
+                "SELECT ST_X(geom) AS x, ST_Y(geom) AS y FROM app.places WHERE id=%s", [place["id"]]
+            ).fetchone()
+        original = coords()
+        update = self.api.PlaceUpdate(name="A", note="changed", version=place["version"],
+                                      longitude=118.8954163, latitude=32.0528988, preserve_geometry=True)
+        result = self.api.update_place(place["id"], update)
+        self.assertEqual(coords(), original)
+        update.version = result["version"]
+        update.preserve_geometry = False
+        self.api.update_place(place["id"], update)
+        self.assertEqual(coords(), {"x": update.longitude, "y": update.latitude})
 
     def test_retry_lost_gpx_response_returns_original_ids(self):
         client = TestClient(self.api.app)

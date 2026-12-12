@@ -83,7 +83,7 @@ Invoke-SuiteStep -Id "python-reliability" -Description "MCP framing, GPX transac
 Invoke-SuiteStep -Id "frontend-reliability" -Description "delayed responses, route snapshots, and empty map catalogs" -Action {
   Invoke-NativeCommand -Executable "node" -Arguments @("tests/frontend-reliability.cjs") -Operation "Frontend reliability tests"
 }
-foreach ($reliabilityScript in @("backup-reliability.ps1", "offline-kit-reliability.ps1", "offline-map-reliability.ps1", "operations-reliability.ps1")) {
+foreach ($reliabilityScript in @("backup-reliability.ps1", "offline-kit-reliability.ps1", "offline-map-reliability.ps1", "advanced-kit-reliability.ps1", "recovery-regressions.ps1", "operations-reliability.ps1")) {
   Invoke-SuiteStep -Id ([IO.Path]::GetFileNameWithoutExtension($reliabilityScript)) -Description "isolated files and failure recovery" -Action {
     Invoke-NativeCommand -Executable $powerShellExecutable -Arguments @("-NoProfile", "-File", (Join-Path $PSScriptRoot $reliabilityScript)) -Operation $reliabilityScript
   }

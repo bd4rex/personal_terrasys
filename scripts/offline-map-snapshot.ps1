@@ -30,6 +30,16 @@ function Copy-TerraSysOfflineMap {
     if ($sourceHash -ne ([string]$manifest.source.sha256).ToLowerInvariant()) {
       throw "The map source changed since its build; refusing an inconsistent offline snapshot: $($Dataset.id)"
     }
+    # Keep the catalog download path available for an offline direct rebuild.
+    if ($Dataset.PSObject.Properties['sourceProfile'] -and $Dataset.sourceProfile.mode -eq 'direct') {
+      $download = ([string]$Dataset.sourceProfile.snapshotFile).Replace('\','/')
+      if ($download -notmatch '^raw/osm/.+\.pbf$' -or $download.Split('/') -contains '..') { throw "Unexpected direct snapshot path: $download" }
+      if ($download -ne $sourceRelative) {
+        $local = Join-Path $Destination $download
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $local) | Out-Null
+        Copy-Item -LiteralPath (Join-Path $Destination $sourceRelative) -Destination $local -Force
+      }
+    }
     return [pscustomobject][ordered]@{
       id = [string]$Dataset.id; product = $productRelative; details = $detailsRelative; source = $sourceRelative
     }

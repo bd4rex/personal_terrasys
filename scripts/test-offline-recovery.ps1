@@ -6,6 +6,9 @@ param(
 
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
+. (Join-Path $PSScriptRoot 'recovery-checks.ps1')
+. (Join-Path $PSScriptRoot 'shared-index-support.ps1')
+. (Join-Path $PSScriptRoot 'catalog-utils.ps1')
 $contextArgs = @()
 if ($RecoveryContext) { $contextArgs = @('--context', $RecoveryContext) }
 . (Join-Path $PSScriptRoot 'recovery-images.ps1')
@@ -34,6 +37,8 @@ $id = [guid]::NewGuid().ToString("N").Substring(0, 8)
 $network = "terrasys-recovery-$id"
 $volume = "terrasys_recovery_$id"
 $nominatimVolume = "terrasys_recovery_nominatim_$id"
+$cartoVolume = "terrasys_recovery_carto_$id"
+$carto = "terrasys-recovery-carto-$id"
 $postgres = "terrasys-recovery-postgis-$id"
 $api = "terrasys-recovery-api-$id"
 $martin = "terrasys-recovery-martin-$id"
@@ -100,6 +105,8 @@ try {
     $report.imageIds = $images
   }
   New-Item -ItemType Directory -Force -Path $media, $exports, $terrain, $maintenance | Out-Null
+  $preferences = Join-Path $payload 'data/maintenance/map-pack-state.json'
+  if (Test-Path -LiteralPath $preferences) { Copy-Item -LiteralPath $preferences -Destination $maintenance }
   if (Test-Path -LiteralPath (Join-Path $backup.FullName "media")) {
     Get-ChildItem -LiteralPath (Join-Path $backup.FullName "media") -Force |
       Copy-Item -Destination $media -Recurse -Force
@@ -145,22 +152,7 @@ try {
   docker @contextArgs exec $postgres rm -f /tmp/terrasys.dump
   Assert-NativeSuccess "Removing the temporary recovery dump"
 
-  # Verify every distinct media reference, including records after the first.
-  $mediaSql = "SELECT json_build_object('files', COALESCE(json_agg(ref), '[]'::json)) FROM (SELECT DISTINCT stored_path, byte_size, sha256 FROM app.media) AS ref"
-  $mediaRaw = docker @contextArgs exec $postgres psql -X -qAt -v ON_ERROR_STOP=1 -U gis -d terrasys -c $mediaSql
-  Assert-NativeSuccess "Reading restored media references"
-  $references = ($mediaRaw -join [Environment]::NewLine) | ConvertFrom-Json
-  if ($null -eq $references -or $references.files -isnot [array]) { throw "Invalid restored media references." }
-  foreach ($ref in $references.files) {
-    $relative = ([string]$ref.stored_path).Replace('\', '/')
-    if (-not $relative -or [IO.Path]::IsPathRooted($relative) -or $relative.Contains(':') -or $relative.Split('/') -contains '..') {
-      throw "Invalid restored media path."
-    }
-    $file = Get-Item -LiteralPath (Join-Path $media $relative)
-    if ($file.Length -ne [int64]$ref.byte_size -or (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash -ne $ref.sha256) {
-      throw "Recovered photo does not match its database record: $relative"
-    }
-  }
+  $mediaVerified = Assert-TerraSysRestoredMedia -Container $postgres -MediaRoot $media -ContextArgs $contextArgs
 
   $countSql = "SELECT (SELECT count(*) FROM app.places),(SELECT count(*) FROM app.tracks),(SELECT count(*) FROM app.media),(SELECT count(*) FROM app.reference_places),(SELECT count(*) FROM app.collections),(SELECT count(*) FROM public.app_schema_migrations);"
   $countText = ((docker @contextArgs exec $postgres psql -U gis -d terrasys -At -F '|' -c $countSql) -join "").Trim()
@@ -189,6 +181,18 @@ try {
       tar -C /target -xzf "/backup/$([IO.Path]::GetFileName($nominatimArchive))"
     Assert-NativeSuccess "Restoring the isolated Nominatim volume"
 
+    if ($kitInfo.osmCartoIncluded) {
+      $cartoName = [IO.Path]::GetFileName([string]$kitInfo.osmCartoArchive)
+      docker @contextArgs volume create $cartoVolume | Out-Null
+      Assert-NativeSuccess 'Creating temporary Carto volume'
+      docker @contextArgs run --pull=never --network $network --rm -v "${cartoVolume}:/target" -v "${dockerRoot}:/backup:ro" `
+        $images.postgis tar -C /target -xzf "/backup/$cartoName"
+      Assert-NativeSuccess 'Restoring isolated Carto volume'
+      $apache = Join-Path $payload 'services/osm-carto-apache.conf'
+      docker @contextArgs run --pull=never -d --name $carto --network $network --network-alias osm-carto --shm-size 1g `
+        -v "${cartoVolume}:/data/database/" -v "${apache}:/etc/apache2/sites-available/000-default.conf:ro" $images.osmCarto run | Out-Null
+      Assert-NativeSuccess 'Starting isolated Carto'
+    }
     $coreRoot = Join-Path $payload "raw\osm\china"
     docker @contextArgs run --pull=never -d --name $nominatim --network $network --network-alias nominatim `
       -e "PBF_PATH=/data/terrasys-core-latest.osm.pbf" -e "UPDATE_MODE=none" -e "FREEZE=true" `
@@ -240,6 +244,8 @@ try {
       Start-Sleep -Seconds 1
     }
     if (-not $advancedReady) { throw "One or more isolated advanced services did not become ready." }
+    Register-TerraSysSharedIndexes -Root $payload -Maintenance $maintenance -Routing $routingWork `
+      -Nominatim $nominatim -Valhalla $valhalla -Volume $nominatimVolume -ContextArgs $contextArgs
   }
 
   $catalogPath = Join-Path $payload "web\config\map-catalog.json"
@@ -307,6 +313,16 @@ try {
     throw "Isolated API did not become ready."
   }
 
+  $cartoReady = $false
+  if ($kitInfo.advancedCapabilities -and $kitInfo.osmCartoIncluded) {
+    $probe = "import urllib.request; from PIL import Image; from io import BytesIO; im=Image.open(BytesIO(urllib.request.urlopen('http://osm-carto/tile/8/212/103.png',timeout=30).read())); im.load(); assert im.format=='PNG' and im.size==(256,256)"
+    for ($attempt = 0; $attempt -lt 30; $attempt++) {
+      docker @contextArgs exec $api python -c $probe *> $null
+      if ($LASTEXITCODE -eq 0) { $cartoReady = $true; break }
+      Start-Sleep -Seconds 2
+    }
+    if (-not $cartoReady) { throw 'Restored Carto did not render a valid PNG tile.' }
+  }
   $health = Get-ApiJson $api "http://127.0.0.1:8000/health" "Checking isolated API health"
   $status = Get-ApiJson $api "http://127.0.0.1:8000/status" "Checking isolated API status"
   $packStatus = Get-ApiJson $api "http://127.0.0.1:8000/map-packs" "Checking isolated region packs"
@@ -449,7 +465,7 @@ try {
     searchResults = @($search.results).Count
     exportFeatures = [int64]$export.features
     mediaRecords = [int64]$mediaCheck.records
-    mediaFilesVerified = $references.files.Count
+    mediaFilesVerified = $mediaVerified
     mediaFirstFileBytesRead = [int64]$mediaCheck.firstFileBytesRead
     martinSources = $martinSources
     webHealth = (($webHealth -join "").Trim())
@@ -462,6 +478,7 @@ try {
     nauticalFeatures = @($nauticalData.features).Count
     pmtilesHeaders = $pmtilesHeaders
     advancedServices = if ($kitInfo.advancedCapabilities) { [ordered]@{
+      cartoTile = $cartoReady
       geocoder = [bool]$capabilities.services.geocoder.available
       geocodeResults = @($geocode.results).Count
       routing = [bool]$capabilities.services.routing.available
@@ -483,6 +500,7 @@ try {
       $started.nominatim = $nominatim
       $started.valhalla = $valhalla
       $started.kiwix = $kiwix
+      $started.osmCarto = $carto
     }
     foreach ($key in $started.Keys) {
       Assert-TerraSysRecoveryContainer -Name $started[$key] -ExpectedId $images.$key -ContextArgs $contextArgs
@@ -499,11 +517,12 @@ finally {
   $cleanupErrorAction = $ErrorActionPreference
   $ErrorActionPreference = "SilentlyContinue"
   if ($networkCreated) {
-    foreach ($container in @($web, $martin, $api, $kiwix, $valhalla, $nominatim, $postgres)) {
+    foreach ($container in @($web, $martin, $api, $kiwix, $valhalla, $nominatim, $carto, $postgres)) {
       docker @contextArgs rm -f $container *> $null
     }
     docker @contextArgs volume rm -f $volume *> $null
     docker @contextArgs volume rm -f $nominatimVolume *> $null
+    docker @contextArgs volume rm -f $cartoVolume *> $null
     docker @contextArgs network rm $network *> $null
   }
   $ErrorActionPreference = $cleanupErrorAction

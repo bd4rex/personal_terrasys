@@ -129,7 +129,7 @@ if ($includesDockerImages -and -not ($entries.Path -contains "docker/terrasys-im
   throw "Offline-kit metadata references a missing Docker image archive."
 }
 $rebuildReady = $projectComplete -and $imagesComplete -and
-  (-not $kitInfo.advancedCapabilities -or $kitInfo.nominatimIndexIncluded)
+  (-not $kitInfo.advancedCapabilities -or ($kitInfo.nominatimIndexIncluded -and $kitInfo.osmCartoIncluded))
 
 if ($kitInfo.advancedCapabilities) {
   foreach ($relative in @(
@@ -158,6 +158,44 @@ if (@($kitInfo.operationalResources).Count) {
     throw "Operational offline-kit knowledge archives are incomplete."
   }
 }
+$hasEvidence = $byPath.ContainsKey('payload/TerraSys/shared-index-snapshot.json')
+if ($kitInfo.advancedCapabilities -and $kitInfo.nominatimIndexIncluded) {
+  $corePath = 'payload/TerraSys/raw/osm/china/terrasys-core.manifest.json'
+  $core = Get-Content -Raw -LiteralPath (Join-Path $kit $corePath) | ConvertFrom-Json
+  $sourceDigest = [string]$core.product.sha256
+  foreach ($name in @('raw/osm/china/terrasys-core-latest.osm.pbf', 'products/routing/valhalla/terrasys-core-latest.osm.pbf')) {
+    if ($sourceDigest -notmatch '^[a-f0-9]{64}$' -or -not $byPath.ContainsKey("payload/TerraSys/$name") -or
+        $byPath["payload/TerraSys/$name"].SHA256 -ne $sourceDigest) { throw "Shared index source mismatch: $name" }
+  }
+  if ([int]$kitInfo.schemaVersion -ge 6) {
+    $inputs = @{}
+    foreach ($item in $core.inputs) { $inputs[[string]$item.id] = [string]$item.sha256 }
+    $preferences = 'payload/TerraSys/data/maintenance/map-pack-state.json'
+    $disabled = @()
+    if ($byPath.ContainsKey($preferences)) {
+      $disabled = @((Get-Content -Raw -LiteralPath (Join-Path $kit $preferences) | ConvertFrom-Json).disabledPackIds)
+    }
+    $enabledCount = 0
+    foreach ($pack in $kitInfo.regionPacks) {
+      if ($pack.id -in $disabled) { continue }
+      $enabledCount++
+      $inputPath = "payload/TerraSys/$($pack.source)"
+      if (-not $byPath.ContainsKey($inputPath) -or $inputs[$pack.id] -ne $byPath[$inputPath].SHA256) {
+        throw "Shared index inputs differ from the archived map: $($pack.id)"
+      }
+    }
+    if (-not $enabledCount) { throw 'Shared indexes require an enabled archived map.' }
+  }
+  if ($hasEvidence) {
+    $evidence = Get-Content -Raw -LiteralPath (Join-Path $kit 'payload/TerraSys/shared-index-snapshot.json') | ConvertFrom-Json
+    if ($evidence.schemaVersion -ne 1 -or $evidence.sourceSha256 -ne $sourceDigest -or
+        $evidence.archiveSha256 -ne $byPath[[string]$kitInfo.nominatimIndexArchive].SHA256 -or
+        $evidence.routingSha256 -ne $byPath['payload/TerraSys/products/routing/valhalla/valhalla_tiles.tar'].SHA256) {
+      throw 'Shared index evidence does not match this offline snapshot.'
+    }
+  } elseif ([int]$kitInfo.schemaVersion -ge 6) { throw 'Shared index snapshot evidence is missing.' }
+  else { $rebuildReady = $false }
+}
 if ($kitInfo.nominatimIndexIncluded -and -not ($entries.Path -contains $kitInfo.nominatimIndexArchive)) {
   throw "Offline-kit metadata references a missing Nominatim index archive."
 }
@@ -179,7 +217,15 @@ if ($kitInfo.osmCartoIncluded) {
   }
 }
 
+$capabilities = @('personal')
+if ($rebuildReady) { $capabilities += 'rebuild-ready' }
+if ($imagesComplete) { $capabilities += 'images' }
+if ($kitInfo.nominatimIndexIncluded) { $capabilities += 'nominatim' }
+if ($kitInfo.osmCartoIncluded) { $capabilities += 'carto' }
+if ($kitInfo.advancedCapabilities) { $capabilities += 'advanced' }
+if ($hasEvidence) { $capabilities += 'index-evidence' }
 $verification = [ordered]@{
+  capabilities = $capabilities
   schemaVersion = 1
   status = "verified"
   projectComplete = $projectComplete
@@ -198,6 +244,7 @@ if (-not $NoReceipt) {
 
 [pscustomobject]@{
   Status = "verified"
+  Capabilities = $capabilities
   ProjectComplete = $projectComplete
   RebuildReady = $rebuildReady
   Kit = $kit

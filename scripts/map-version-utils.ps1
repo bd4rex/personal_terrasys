@@ -135,9 +135,62 @@ function Repair-TerraSysMapActivations {
   }
 }
 
+function Save-TerraSysMapSource {
+  param([string]$Root, [string]$PackId, [string]$Source, [string]$Digest)
+  if ($PackId -notmatch '^[a-z0-9][a-z0-9_-]*$' -or $Digest -notmatch '^[0-9a-f]{64}$') { throw 'Invalid versioned source identity.' }
+  $relative = "raw/osm/map-versions/$PackId/$($Digest.ToLowerInvariant()).osm.pbf"
+  $archive = Join-Path $Root $relative
+  if (-not (Test-Path -LiteralPath $archive -PathType Leaf)) {
+    New-Item -ItemType Directory -Path (Split-Path -Parent $archive) -Force | Out-Null
+    $temporary = "$archive.$([guid]::NewGuid().ToString('N')).tmp"
+    try {
+      # Download and extraction replace the original by rename, never in-place.
+      try { New-Item -ItemType HardLink -Path $temporary -Target $Source -ErrorAction Stop | Out-Null }
+      catch { Copy-Item -LiteralPath $Source -Destination $temporary }
+      if ((Get-FileHash -LiteralPath $temporary).Hash -ne $Digest) { throw "Source changed during snapshot: $PackId" }
+      [IO.File]::Move($temporary, $archive)
+    }
+    finally { Remove-Item -LiteralPath $temporary -Force -ErrorAction SilentlyContinue }
+  } elseif ((Get-FileHash -LiteralPath $archive).Hash -ne $Digest) { throw "Invalid archived map source: $archive" }
+  return $relative
+}
+
+function Protect-TerraSysMapSources {
+  # Under the pack lock, migrate legacy mutable references before replacing a PBF.
+  param([string]$Root, [string]$PackId, [string]$Source)
+  $paths = Get-TerraSysMapPaths (Join-Path $Root 'products/tiles/pmtiles') $PackId
+  foreach ($name in @($paths.Names[1], $paths.Names[3])) {
+    $path = Join-Path $paths.Root $name
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { continue }
+    $manifest = Get-Content -Raw -LiteralPath $path | ConvertFrom-Json
+    if (-not $manifest.source.file -or (Join-Path $Root $manifest.source.file) -ne $Source) { continue }
+    $digest = [string]$manifest.source.sha256
+    $match = @($Source, "$Source.previous") | Where-Object {
+      (Test-Path -LiteralPath $_ -PathType Leaf) -and (Get-FileHash -LiteralPath $_).Hash -eq $digest
+    } | Select-Object -First 1
+    if ($match) {
+      $manifest.source.file = Save-TerraSysMapSource $Root $PackId $match $digest
+      Write-TerraSysMapJournal $path $manifest
+    } else { Write-Warning "Legacy PBF unavailable for $name. Rollback to this version will be refused." }
+  }
+}
+
+function Assert-TerraSysMapSource {
+  param([string]$ProductRoot, [object]$Manifest)
+  $rootPath = [IO.Path]::GetFullPath((Join-Path $ProductRoot '../../..'))
+  $relative = ([string]$Manifest.source.file).Replace('\','/')
+  if (-not $relative -or [IO.Path]::IsPathRooted($relative) -or $relative.Contains(':') -or $relative.Split('/') -contains '..') {
+    throw "Invalid map source path: $relative"
+  }
+  $source = Join-Path $rootPath $relative
+  if (-not (Test-Path -LiteralPath $source -PathType Leaf) -or (Get-FileHash -LiteralPath $source).Hash -ne $Manifest.source.sha256) {
+    throw "Matching source PBF unavailable for map version: $relative"
+  }
+}
+
 function Invoke-TerraSysMapActivation {
   # Caller holds the pack lock throughout candidate validation and activation.
-  param([string]$ProductRoot, [string]$PackId, [string]$CandidateProduct = '', [string]$CandidateManifest = '', [switch]$Rollback)
+  param([string]$ProductRoot, [string]$PackId, [string]$CandidateProduct = '', [string]$CandidateManifest = '', [switch]$Rollback, [string]$TargetManifestSha256 = '')
   $paths = Get-TerraSysMapPaths $ProductRoot $PackId
   Restore-TerraSysMapActivation $ProductRoot $PackId
   $currentProduct = Join-Path $paths.Root $paths.Names[0]
@@ -147,10 +200,19 @@ function Invoke-TerraSysMapActivation {
   $current = $null
   if ($Rollback) {
     $current = Assert-TerraSysMapVersion $paths.Root $currentProduct $currentManifest
-    $null = Assert-TerraSysMapVersion $paths.Root $previousProduct $previousManifest
+    if ($TargetManifestSha256) {
+      if ((Get-FileHash -LiteralPath $currentManifest).Hash -eq $TargetManifestSha256) {
+        Assert-TerraSysMapSource $paths.Root $current
+        return
+      }
+      if ((Get-FileHash -LiteralPath $previousManifest).Hash -ne $TargetManifestSha256) { throw 'Rollback target changed. Select a version again.' }
+    }
+    $previous = Assert-TerraSysMapVersion $paths.Root $previousProduct $previousManifest
+    Assert-TerraSysMapSource $paths.Root $previous
   }
   else {
     $candidate = Assert-TerraSysMapVersion $paths.Root $CandidateProduct $CandidateManifest
+    Assert-TerraSysMapSource $paths.Root $candidate
     if ((Test-Path -LiteralPath $currentProduct -PathType Leaf) -and (Test-Path -LiteralPath $currentManifest -PathType Leaf)) {
       try { $current = Assert-TerraSysMapVersion $paths.Root $currentProduct $currentManifest }
       catch { Write-Warning "The existing map version is incomplete; retaining its earlier rollback version." }

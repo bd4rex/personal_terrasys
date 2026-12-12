@@ -24,9 +24,11 @@ function Write-Version([string]$Directory, [string]$Stem, [byte]$Marker) {
   $details = Join-Path $Directory $detailsName
   Write-Archive $product $Marker
   Write-Archive $details $Marker 16385
+  $source = Join-Path $Directory "../../../raw/source-$Marker.pbf"
+  [IO.File]::WriteAllText([IO.Path]::GetFullPath($source), "source-$Marker")
   $manifest = [ordered]@{
     schemaVersion = 3; generatedAt = '2026-01-01T00:00:00Z'
-    source = @{ sha256 = "source-$Marker"; sequenceNumber = "$Marker" }
+    source = @{ file = "raw/source-$Marker.pbf"; sha256 = (Get-FileHash -LiteralPath $source).Hash; sequenceNumber = "$Marker" }
     product = @{ bytes = (Get-Item $product).Length; sha256 = (Get-FileHash $product).Hash.ToLowerInvariant() }
     details = @{ file = "products/tiles/pmtiles/$detailsName"; bytes = (Get-Item $details).Length; sha256 = (Get-FileHash $details).Hash.ToLowerInvariant() }
   }
@@ -38,7 +40,7 @@ function New-OperationFixture([string]$Name) {
   foreach ($relative in @('scripts', 'config/planetiler', 'raw', 'products/tiles/pmtiles', 'services', 'data/media', 'backups/sample')) {
     New-Item -ItemType Directory -Path (Join-Path $directory $relative) -Force | Out-Null
   }
-  foreach ($script in @('map-version-utils.ps1', 'build-region-pack.ps1', 'build-region-details.ps1', 'write-region-manifest.ps1', 'region-pack.ps1', 'restore-terrasys.ps1', 'offline-kit-support.ps1')) {
+  foreach ($script in @('map-version-utils.ps1', 'recovery-checks.ps1', 'build-region-pack.ps1', 'build-region-details.ps1', 'write-region-manifest.ps1', 'region-pack.ps1', 'restore-terrasys.ps1', 'offline-kit-support.ps1')) {
     Copy-Item -LiteralPath (Join-Path $repository "scripts/$script") -Destination (Join-Path $directory "scripts/$script")
   }
   Copy-Item -LiteralPath (Join-Path $repository 'config/offline-kit.json') -Destination (Join-Path $directory 'config/offline-kit.json')
@@ -134,6 +136,12 @@ function docker {
       Remove-Item -LiteralPath $connectionPath -Force
     }
     return
+  }
+  if ($arguments -contains 'psql' -and $arguments[-1].Contains('SELECT DISTINCT stored_path')) {
+    if (Test-Path -LiteralPath (Join-Path $fixture 'missing-photo.fail')) {
+      return '{"files":[{"stored_path":"missing.jpg","byte_size":12,"sha256":"abcd"}]}'
+    }
+    return '{"files":[]}'
   }
   if ($arguments[0] -eq 'exec') { return }
   if ($arguments[0] -eq 'run') {
@@ -262,8 +270,29 @@ try {
   $previousBeforeRefresh = (Get-FileHash -LiteralPath (Join-Path $products 'fixture.previous.manifest.json')).Hash
   Assert-Operation ((Start-Fixture $fixture build) -eq 0) 'Identical candidate refresh failed'
   Assert-Operation ((Get-FileHash -LiteralPath (Join-Path $products 'fixture.previous.manifest.json')).Hash -eq $previousBeforeRefresh) 'Identical refresh discarded the earlier rollback version'
+  $current = Get-Content -Raw -LiteralPath (Join-Path $products 'fixture.manifest.json') | ConvertFrom-Json
+  $details = Join-Path $fixture $current.details.file
+  $bytes = [IO.File]::ReadAllBytes($details)
+  $bytes[130] = 77
+  [IO.File]::WriteAllBytes($details, $bytes)
+  Assert-Operation ((Start-Fixture $fixture build) -eq 0) 'Rebuild failed on corrupt detail archive'
+  $repaired = Assert-TerraSysMapVersion $products (Join-Path $products 'fixture.pmtiles') (Join-Path $products 'fixture.manifest.json')
+  Assert-Operation ($repaired.details.sha256 -eq $current.details.sha256 -and $repaired.details.file -ne $current.details.file) 'Corrupt details were trusted during rebuild'
+  $passed.Add('regenerate-corrupt-details')
   Assert-Operation ((Start-Fixture $fixture rollback) -eq 0) "Successful version rollback failed; inspect $fixture"
+  $target = (Get-FileHash -LiteralPath (Join-Path $products 'fixture.manifest.json')).Hash
+  Invoke-TerraSysMapActivation $products fixture -Rollback -TargetManifestSha256 $target
+  Assert-Operation ((Get-FileHash -LiteralPath (Join-Path $products 'fixture.manifest.json')).Hash -eq $target) 'Replay reversed a successful rollback'
+  $previous = Get-Content -Raw -LiteralPath (Join-Path $products 'fixture.previous.manifest.json') | ConvertFrom-Json
+  Assert-Operation ($previous.source.file -like 'raw/osm/map-versions/fixture/*.osm.pbf') 'Built map references mutable input'
+  $missing = Join-Path $fixture $previous.source.file
+  Move-Item -LiteralPath $missing -Destination "$missing.unavailable"
+  $rejected = $false
+  try { Invoke-TerraSysMapActivation $products fixture -Rollback } catch { $rejected = $_.Exception.Message -match 'source PBF unavailable' }
+  Assert-Operation $rejected 'Missing PBF allowed a rollback'
+  Assert-Operation ((Get-FileHash -LiteralPath (Join-Path $products 'fixture.manifest.json')).Hash -eq $target) 'Missing PBF changed published version'
   $passed.Add('complete-build-and-rollback')
+  $passed.Add('idempotent-rollback-and-missing-source')
 
   foreach ($failurePoint in 1..4) {
     $fixture = New-OperationFixture "rollback-failure-$failurePoint"
@@ -361,7 +390,7 @@ finally { $lock.Dispose() }
     $passed.Add("restore-early-$scenario-failure")
   }
 
-  foreach ($scenario in @('database', 'media', 'migration')) {
+  foreach ($scenario in @('database', 'media', 'migration', 'missing-photo')) {
     $fixture = New-OperationFixture "restore-$scenario-failure"
     'true' | Set-Content -LiteralPath (Join-Path $fixture "$scenario.fail")
     Assert-Operation ((Start-Fixture $fixture restore) -ne 0) "Restore $scenario failure unexpectedly succeeded"

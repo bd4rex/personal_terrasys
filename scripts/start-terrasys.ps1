@@ -5,11 +5,11 @@ param(
 $ErrorActionPreference = "Stop"
 
 $root = Split-Path -Parent $PSScriptRoot
-. (Join-Path $PSScriptRoot "map-version-utils.ps1")
-Repair-TerraSysMapActivations -ProductRoot (Join-Path $root "products\tiles\pmtiles")
-if (Test-Path -LiteralPath (Join-Path $root "data\restore-recovery\active.json")) {
-  throw "A personal-data restore was interrupted. Run restore-terrasys.ps1 -RecoverInterrupted before starting TerraSys."
-}
+. (Join-Path $PSScriptRoot 'recovery-checks.ps1')
+Assert-TerraSysRestoreComplete $root
+. (Join-Path $PSScriptRoot 'shared-index-support.ps1')
+. (Join-Path $PSScriptRoot 'catalog-utils.ps1')
+Repair-TerraSysMapActivations -ProductRoot (Join-Path $root 'products/tiles/pmtiles')
 $services = Join-Path $root "services"
 $envFile = Join-Path $services ".env"
 $isWindowsHost = [Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT
@@ -114,6 +114,7 @@ if (-not (Test-DockerEngine)) {
   if (-not $dockerReady) { throw "Docker Desktop did not become ready within 180 seconds." }
 }
 
+Repair-TerraSysIndexSwitch -Root $root
 if (-not (Test-Path $envFile)) {
   "POSTGRES_PASSWORD=$(New-LocalSecret)" | Set-Content -Encoding ASCII $envFile
 }
@@ -211,6 +212,20 @@ else {
 $advancedReady = (Test-Path -LiteralPath (Join-Path $root "raw\osm\china\terrasys-core-latest.osm.pbf") -PathType Leaf) -and
   (Test-Path -LiteralPath (Join-Path $valhallaDataPath "terrasys-core-latest.osm.pbf") -PathType Leaf) -and
   (Test-Path -LiteralPath (Join-Path $root "products\encyclopedia\wikipedia_zh_all_mini_2026-05.zim") -PathType Leaf)
+$initialIndex = Join-Path $root 'data/maintenance/validate-shared-index.json'
+if ($advancedReady -and (Test-Path -LiteralPath $initialIndex -PathType Leaf)) {
+  $request = Get-Content -Raw -LiteralPath $initialIndex | ConvertFrom-Json
+  if (-not $request.volume) {
+    # First preparation uses external volumes, which Compose cannot create.
+    foreach ($entry in @(@('NOMINATIM_VOLUME_NAME','services_terrasys_nominatim_data'), @('OSM_CARTO_VOLUME_NAME','terrasys_osm_carto_data'))) {
+      $configured = Get-Content -LiteralPath $envFile | Where-Object { $_ -match "^$($entry[0])=" } | Select-Object -First 1
+      if (-not $configured -and -not [Environment]::GetEnvironmentVariable($entry[0])) {
+        docker volume create $entry[1] | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "Cannot prepare external volume $($entry[1])" }
+      }
+    }
+  }
+}
 $profileArguments = if ($advancedReady) { @("--profile", "advanced") } else { @() }
 
 # Every host-side bind target must exist before Docker starts. Otherwise Docker
@@ -290,6 +305,12 @@ finally {
 }
 
 $maintenanceRoot = Join-Path $root "data\maintenance"
+if ($advancedReady -and (Test-Path -LiteralPath $initialIndex -PathType Leaf)) {
+  $request = Get-Content -Raw -LiteralPath $initialIndex | ConvertFrom-Json
+  Register-TerraSysSharedIndexes -Root $root -Maintenance $maintenanceRoot -Routing $valhallaDataPath `
+    -Nominatim terrasys-nominatim -Valhalla terrasys-valhalla -Volume $request.volume -Attempts $request.attempts
+  Remove-Item -LiteralPath $initialIndex -Force
+}
 $workerScript = Join-Path $PSScriptRoot "maintenance-worker.ps1"
 $workerStatePath = Join-Path $maintenanceRoot "worker.json"
 $stopRequestPath = Join-Path $maintenanceRoot "stop.request"

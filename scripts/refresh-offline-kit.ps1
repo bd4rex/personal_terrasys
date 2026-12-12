@@ -65,18 +65,10 @@ $infoPath = Join-Path $stage 'kit-info.json'
 New-Item -ItemType Directory -Path $stage | Out-Null
 New-Item -ItemType Directory -Path (Join-Path $stage 'docker') | Out-Null
 
-function Copy-PayloadFile([string]$Source, [string]$RelativePath) {
-  $destination = Join-Path $payload $RelativePath
-  New-Item -ItemType Directory -Force -Path (Split-Path -Parent $destination) | Out-Null
-  Copy-Item -LiteralPath $Source -Destination $destination -Force
-}
-
 Copy-TerraSysOfflineProject -Root $root -Destination $payload
 
-$mapPackState = Join-Path $root "data\maintenance\map-pack-state.json"
-if (Test-Path -LiteralPath $mapPackState -PathType Leaf) {
-  Copy-PayloadFile $mapPackState "data\maintenance\map-pack-state.json"
-}
+# The map settings and index evidence belong to the archived data snapshot.
+# Keep them with the retained files even when the live machine has moved on.
 
 Copy-Item -LiteralPath (Join-Path $root "docs\OFFLINE_RECOVERY.md") -Destination (Join-Path $kit "README-OFFLINE.md") -Force
 Copy-Item -LiteralPath (Join-Path $root "scripts\restore-offline-kit.ps1") -Destination (Join-Path $kit "restore-offline-kit.ps1") -Force
@@ -92,7 +84,7 @@ if (-not $SkipDockerImages) {
   Move-Item -LiteralPath $stagedArchive -Destination $archive -Force
 }
 
-$info | Add-Member -NotePropertyName schemaVersion -NotePropertyValue 5 -Force
+if ([int]$info.schemaVersion -lt 5) { $info | Add-Member -NotePropertyName schemaVersion -NotePropertyValue 5 -Force }
 if (-not $SkipDockerImages) {
   $info | Add-Member -NotePropertyName includesDockerImages -NotePropertyValue $true -Force
   $info | Add-Member -NotePropertyName dockerImages -NotePropertyValue $images -Force

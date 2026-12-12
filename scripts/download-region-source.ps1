@@ -1,7 +1,8 @@
 param(
   [Parameter(Mandatory = $true)]
   [string]$PackId,
-  [switch]$Refresh
+  [switch]$Refresh,
+  [switch]$PackLockHeld
 )
 
 $ErrorActionPreference = "Stop"
@@ -197,6 +198,14 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "Downloading $($pack.name) state failed." }
   }
 
+  $directLock = $null
+  if ($profile.mode -eq 'direct') {
+    . (Join-Path $PSScriptRoot 'map-version-utils.ps1')
+    $productRoot = Join-Path $root 'products/tiles/pmtiles'
+    if (-not $PackLockHeld) { $directLock = Enter-TerraSysMapLock $productRoot $PackId }
+    Restore-TerraSysMapActivation $productRoot $PackId
+    Protect-TerraSysMapSources $root $PackId $target
+  }
   $previousTarget = "$target.previous"
   $previousState = if ($stateTarget) { "$stateTarget.previous" } else { $null }
   if (Test-Path -LiteralPath $target) { Move-Item -LiteralPath $target -Destination $previousTarget -Force }
@@ -223,6 +232,7 @@ try {
   }
 }
 finally {
+  if ($directLock) { $directLock.Dispose() }
   if ($stagedActivated -and (Test-Path -LiteralPath $legacyStaged)) { Remove-Item -LiteralPath $legacyStaged -Force }
   if (Test-Path -LiteralPath $checksumFile) { Remove-Item -LiteralPath $checksumFile -Force }
   if ($stagedActivated -and $statePreflight -and (Test-Path -LiteralPath $statePreflight)) { Remove-Item -LiteralPath $statePreflight -Force }

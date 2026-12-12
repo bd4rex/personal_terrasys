@@ -43,13 +43,8 @@ $checks.PMTilesRange = "206"
 $checks.RegionPacks = $installedPacks.Count
 $checks.GlobalCatalogPacks = $allPacks.Count
 
-try {
-  $resources = Invoke-RestMethod -Uri "$baseUrl/api/resources?cached=true" -TimeoutSec 10
-}
-catch {
-  # A first start may not have produced the persistent inventory yet.
-  $resources = Invoke-RestMethod -Uri "$baseUrl/api/resources" -TimeoutSec 90
-}
+. (Join-Path $PSScriptRoot 'recovery-checks.ps1')
+$resources = Wait-TerraSysInventory -BaseUrl $baseUrl
 if ($resources.summary.mapPackCount -ne $allPacks.Count -or @($resources.updateChecks).Count -lt 8) {
   throw "Resource inventory lifecycle checks are incomplete."
 }

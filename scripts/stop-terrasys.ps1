@@ -18,6 +18,10 @@ for ($attempt = 0; $attempt -lt 10; $attempt++) {
   Start-Sleep -Seconds 1
 }
 
+if (Test-Path -LiteralPath (Join-Path $maintenanceRoot 'shared-index-switch.json')) {
+  throw 'Shared index activation is in progress. Retry shutdown after the switch completes.'
+}
+
 if (-not (Get-Command docker -ErrorAction SilentlyContinue)) {
   throw "Docker was not found on PATH. Install Docker Engine or Docker Desktop, then run this script again."
 }

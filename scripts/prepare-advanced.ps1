@@ -40,6 +40,13 @@ if (-not $SkipWeather) {
 if (-not $SkipNautical) {
   & (Join-Path $PSScriptRoot "build-nautical.ps1")
 }
+$maintenance = Join-Path $root 'data/maintenance'
+if (-not (Test-Path -LiteralPath (Join-Path $maintenance 'shared-index-state.json'))) {
+  . (Join-Path $PSScriptRoot 'shared-index-support.ps1')
+  New-Item -ItemType Directory -Force -Path $maintenance | Out-Null
+  # Defer validation until the first advanced start, also with -SkipStart.
+  Write-TerraSysMapJournal (Join-Path $maintenance 'validate-shared-index.json') @{ volume=''; attempts=17280 }
+}
 if (-not $SkipStart) {
   & (Join-Path $PSScriptRoot "start-terrasys.ps1")
 }

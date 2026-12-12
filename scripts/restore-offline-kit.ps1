@@ -23,6 +23,16 @@ if (-not $SkipImageLoad -and (-not $kitInfo.includesDockerImages -or -not (Test-
   throw "This kit has no Docker image archive. Use a complete kit or supply images separately with -SkipImageLoad."
 }
 
+if (-not $PrepareOnly) {
+  $checks = Join-Path $PSScriptRoot 'recovery-checks.ps1'
+  if (-not (Test-Path -LiteralPath $checks)) { $checks = Join-Path $payload 'scripts/recovery-checks.ps1' }
+  . $checks
+  Assert-TerraSysEmptyRecoveryEngine
+  if ($kitInfo.advancedCapabilities -and (-not $kitInfo.nominatimIndexIncluded -or -not $kitInfo.osmCartoIncluded)) {
+    throw 'Advanced recovery requires both Nominatim and Carto snapshots. Use -PrepareOnly to extract a partial kit.'
+  }
+}
+
 $target = [IO.Path]::GetFullPath($TargetDirectory).TrimEnd('\')
 if (Test-Path -LiteralPath $target) {
   if (@(Get-ChildItem -LiteralPath $target -Force).Count -gt 0) {
@@ -48,6 +58,14 @@ if (-not $SkipImageLoad) {
   if ($LASTEXITCODE -ne 0) { throw "Loading offline Docker images failed." }
 }
 
+if ($kitInfo.advancedCapabilities) {
+  . (Join-Path $target 'scripts/shared-index-support.ps1')
+  $maintenance = Join-Path $target 'data/maintenance'
+  New-Item -ItemType Directory -Force -Path $maintenance | Out-Null
+  Write-TerraSysMapJournal (Join-Path $maintenance 'validate-shared-index.json') @{
+    volume = 'services_terrasys_nominatim_data'; attempts = 120
+  }
+}
 if ($PrepareOnly) {
   Write-Host "Offline payload restored to: $target"
   Write-Host "Services and the Nominatim volume were not started because -PrepareOnly was supplied."
@@ -101,8 +119,15 @@ if ($kitInfo.osmCartoIncluded) {
     postgis/postgis@sha256:1d95a92144c40198b46908fd92ac365e85d35eaf31bfc36f06c2c09a090c0538 `
     tar -C /target -xzf "/backup/$([IO.Path]::GetFileName($cartoArchive))"
   if ($LASTEXITCODE -ne 0) { throw "Restoring the OSM Carto database failed." }
+  $cartoManifest = Join-Path $target 'products/osm-carto/osm-carto.manifest.json'
+  $cartoMetadata = Get-Content -Raw -LiteralPath $cartoManifest | ConvertFrom-Json
+  if ($cartoMetadata.storage) {
+    $cartoMetadata.storage | Add-Member -NotePropertyName databaseVolume -NotePropertyValue $cartoVolume -Force
+    [IO.File]::WriteAllText($cartoManifest, ($cartoMetadata | ConvertTo-Json -Depth 12), [Text.UTF8Encoding]::new($false))
+  }
 }
 
+Assert-TerraSysEmptyRecoveryEngine
 & (Join-Path $target "scripts\start-terrasys.ps1") -NoBuild
 $backupRoot = Join-Path $target "backups"
 $latestBackup = if ($kitInfo.PSObject.Properties['databaseBackup'] -and $kitInfo.databaseBackup) {
