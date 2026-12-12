@@ -82,7 +82,7 @@ function Copy-TerraSysOfflineProject {
     $source = Join-Path $Root $directory
     if (-not (Test-Path -LiteralPath $source -PathType Container)) { throw "Required project directory is missing: $directory" }
     foreach ($file in Get-ChildItem -LiteralPath $source -Recurse -File -Force) {
-      if ($file.Name -eq ".env" -or $file.Name -like ".env.*.tmp" -or $file.Extension -eq ".pyc" -or $file.FullName -match '[\\/]__pycache__[\\/]') { continue }
+      if ($file.Name -match '^(docker-)?compose\.override\.ya?ml$' -or $file.Name -eq ".env" -or $file.Name -like ".env.*.tmp" -or $file.Extension -eq ".pyc" -or $file.FullName -match '[\\/]__pycache__[\\/]') { continue }
       $relative = Join-Path $directory $file.FullName.Substring($source.Length + 1)
       $files.Add([pscustomobject]@{ Source = $file.FullName; Relative = $relative })
     }

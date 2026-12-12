@@ -143,7 +143,9 @@ $manifest = [ordered]@{
   unavailable = @($unavailable)
   files = @($availableFiles | ForEach-Object { $_.Name })
 }
-[IO.File]::WriteAllText($manifestPath, ($manifest | ConvertTo-Json -Depth 8), $utf8NoBom)
+$pending = "$manifestPath.$([guid]::NewGuid().ToString('N')).tmp"
+[IO.File]::WriteAllText($pending, ($manifest | ConvertTo-Json -Depth 8), $utf8NoBom)
+Move-Item -LiteralPath $pending -Destination $manifestPath -Force
 
 if ($unavailable.Count) {
   Write-Warning "$($unavailable.Count) requested grids were unavailable (normally open water); available land grids remain usable."

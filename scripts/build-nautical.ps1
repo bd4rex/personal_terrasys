@@ -37,6 +37,9 @@ if (Test-Path -LiteralPath $packStatePath -PathType Leaf) {
   $disabledPackIds = @($packState.disabledPackIds | ForEach-Object { [string]$_ })
 }
 
+. (Join-Path $PSScriptRoot 'map-version-utils.ps1')
+$sourceLease = Enter-TerraSysMapSourceRead $root
+try {
 $inputs = @()
 foreach ($dataset in @($catalog.datasets)) {
   $packId = [string]$dataset.id
@@ -115,7 +118,7 @@ try {
   Write-Host "NAUTICAL_STAGE 4/4 VERIFY"
   $payload = Get-Content -Raw -LiteralPath $staged | ConvertFrom-Json
   $featureCount = @($payload.features).Count
-  if ($featureCount -lt 1) { throw "No nautical features were extracted from the installed map packages." }
+  if ($payload.type -ne 'FeatureCollection' -or $payload.features -isnot [array]) { throw 'Invalid nautical GeoJSON export.' }
   Move-Item -LiteralPath $staged -Destination $target -Force
   $manifest = [ordered]@{
     schemaVersion = 2
@@ -142,3 +145,5 @@ finally {
 }
 
 Get-Item -LiteralPath $target, (Join-Path $directory "nautical.manifest.json") | Select-Object FullName, Length, LastWriteTime
+}
+finally { $sourceLease.Dispose() }

@@ -55,7 +55,7 @@ function Assert-TerraSysMapVersion {
   foreach ($path in @($ProductPath, $ManifestPath)) {
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Map version file is missing: $path" }
   }
-  $manifest = Get-Content -Raw -LiteralPath $ManifestPath | ConvertFrom-Json
+  $manifest = Get-Content -Encoding UTF8 -Raw -LiteralPath $ManifestPath | ConvertFrom-Json
   if (-not $manifest.details.file) { throw "Map version has no complete rich-detail companion: $ManifestPath" }
   $detailsName = [IO.Path]::GetFileName(([string]$manifest.details.file).Replace('\', '/'))
   $detailPath = Join-Path $ProductRoot $detailsName
@@ -84,7 +84,7 @@ function Restore-TerraSysMapActivation {
   param([string]$ProductRoot, [string]$PackId)
   $paths = Get-TerraSysMapPaths $ProductRoot $PackId
   if (-not (Test-Path -LiteralPath $paths.Journal -PathType Leaf)) { return }
-  $journal = Get-Content -Raw -LiteralPath $paths.Journal | ConvertFrom-Json
+  $journal = Get-Content -Encoding UTF8 -Raw -LiteralPath $paths.Journal | ConvertFrom-Json
   if ($journal.schemaVersion -ne 1 -or $journal.packId -ne $PackId -or $journal.transactionId -notmatch '^[a-f0-9]{32}$' -or $journal.phase -notin @('pending', 'committed')) {
     throw "Map activation journal is invalid; preserve it for recovery: $($paths.Journal)"
   }
@@ -162,7 +162,7 @@ function Protect-TerraSysMapSources {
   foreach ($name in @($paths.Names[1], $paths.Names[3])) {
     $path = Join-Path $paths.Root $name
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { continue }
-    $manifest = Get-Content -Raw -LiteralPath $path | ConvertFrom-Json
+    $manifest = Get-Content -Encoding UTF8 -Raw -LiteralPath $path | ConvertFrom-Json
     if (-not $manifest.source.file -or (Join-Path $Root $manifest.source.file) -ne $Source) { continue }
     $digest = [string]$manifest.source.sha256
     $match = @($Source, "$Source.previous") | Where-Object {
@@ -186,6 +186,60 @@ function Assert-TerraSysMapSource {
   if (-not (Test-Path -LiteralPath $source -PathType Leaf) -or (Get-FileHash -LiteralPath $source).Hash -ne $Manifest.source.sha256) {
     throw "Matching source PBF unavailable for map version: $relative"
   }
+}
+
+function Enter-TerraSysCartoBuild([string]$Root) {
+  $directory = Join-Path $Root 'data/maintenance'
+  New-Item -ItemType Directory -Force -Path $directory | Out-Null
+  return [IO.File]::Open((Join-Path $directory 'osm-carto-build.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
+}
+
+function Enter-TerraSysMapSourceRead {
+  # Hold this lease from selecting all the manifests until the last PBF read.
+  # Offline copies already hold the per-pack operation lock.
+  param([string]$Root, [switch]$Exclusive)
+  $directory = Join-Path $Root 'data/maintenance'
+  New-Item -ItemType Directory -Force -Path $directory | Out-Null
+  $file = Join-Path $directory 'map-source-retention.lock'
+  $sharing = if ($Exclusive) { [IO.FileShare]::None } else { [IO.FileShare]::ReadWrite }
+  return [IO.File]::Open($file, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, $sharing)
+}
+
+function Remove-TerraSysUnusedMapSources {
+  # Caller holds the pack lock. Only archives belonging to this pack are
+  # eligible. History records are audit metadata, offline kits own their copies.
+  param([string]$ProductRoot, [string]$PackId)
+  $paths = Get-TerraSysMapPaths $ProductRoot $PackId
+  if (Test-Path -LiteralPath $paths.Journal) { return }
+  $project = [IO.Path]::GetFullPath((Join-Path $paths.Root '../../..'))
+  $directory = $project
+  foreach ($segment in @('raw', 'osm', 'map-versions', $PackId)) {
+    $directory = Join-Path $directory $segment
+    if (-not (Test-Path -LiteralPath $directory -PathType Container)) { return }
+    if ((Get-Item -LiteralPath $directory -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { return }
+  }
+  try { $lease = Enter-TerraSysMapSourceRead $project -Exclusive }
+  catch [IO.IOException] { return } # A derivative still needs an older source.
+  try {
+    $keep = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($stem in @($PackId, "$PackId.previous", "$PackId.staged")) {
+      $path = Join-Path $paths.Root "$stem.manifest.json"
+      if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+        if ($stem -eq $PackId -or (Test-Path -LiteralPath (Join-Path $paths.Root "$stem.pmtiles"))) { return }
+        continue
+      }
+      $manifest = Get-Content -Encoding UTF8 -Raw -LiteralPath $path | ConvertFrom-Json
+      if ($manifest.source.sha256 -notmatch '^[a-f0-9]{64}$' -or -not $manifest.source.file) { return }
+      [void]$keep.Add("$($manifest.source.sha256).osm.pbf")
+      [void]$keep.Add([IO.Path]::GetFileName(([string]$manifest.source.file).Replace('\', '/')))
+    }
+    foreach ($archive in Get-ChildItem -LiteralPath $directory -File -Filter '*.osm.pbf') {
+      if ($archive.Name -cnotmatch '^[a-f0-9]{64}\.osm\.pbf$' -or $keep.Contains($archive.Name) -or
+          ($archive.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
+      Remove-Item -LiteralPath $archive.FullName -Force
+    }
+  }
+  finally { $lease.Dispose() }
 }
 
 function Invoke-TerraSysMapActivation {
@@ -214,8 +268,14 @@ function Invoke-TerraSysMapActivation {
     $candidate = Assert-TerraSysMapVersion $paths.Root $CandidateProduct $CandidateManifest
     Assert-TerraSysMapSource $paths.Root $candidate
     if ((Test-Path -LiteralPath $currentProduct -PathType Leaf) -and (Test-Path -LiteralPath $currentManifest -PathType Leaf)) {
-      try { $current = Assert-TerraSysMapVersion $paths.Root $currentProduct $currentManifest }
-      catch { Write-Warning "The existing map version is incomplete; retaining its earlier rollback version." }
+      try {
+        $current = Assert-TerraSysMapVersion $paths.Root $currentProduct $currentManifest
+        Assert-TerraSysMapSource $paths.Root $current
+      }
+      catch {
+        $current = $null
+        Write-Warning "The existing map version is incomplete; retaining its earlier rollback version. $($_.Exception.Message)"
+      }
     }
   }
   $transactionId = [Guid]::NewGuid().ToString('N')
@@ -256,6 +316,8 @@ function Invoke-TerraSysMapActivation {
     throw $activationError
   }
   Restore-TerraSysMapActivation $ProductRoot $PackId
+  try { Remove-TerraSysUnusedMapSources $paths.Root $PackId }
+  catch { Write-Warning "Map activation succeeded. Unused PBF cleanup deferred: $($_.Exception.Message)" }
 }
 
 function Remove-TerraSysUnusedMapDetails {
@@ -266,7 +328,7 @@ function Remove-TerraSysUnusedMapDetails {
   foreach ($name in @($paths.Names[1], $paths.Names[3])) {
     $manifestPath = Join-Path $paths.Root $name
     if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) { continue }
-    $manifest = Get-Content -Raw -LiteralPath $manifestPath | ConvertFrom-Json
+    $manifest = Get-Content -Encoding UTF8 -Raw -LiteralPath $manifestPath | ConvertFrom-Json
     if ($manifest.details.file) { [void]$referenced.Add([IO.Path]::GetFileName(([string]$manifest.details.file).Replace('\', '/'))) }
   }
   Get-ChildItem -LiteralPath $paths.Root -Filter "$PackId.details.*.pmtiles" -File |

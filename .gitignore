@@ -50,6 +50,7 @@ Desktop.ini
 
 # Local credentials and generated service state
 services/.env
+services/docker-compose.override.yml
 data/media/
 data/exports/
 data/imports/

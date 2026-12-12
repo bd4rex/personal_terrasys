@@ -55,7 +55,10 @@ if (@($weather.features).Count -lt 1) { throw "Weather snapshot has no locations
 $checks.WeatherLocations = @($weather.features).Count
 
 $nautical = Invoke-RestMethod -Uri "$baseUrl/api/nautical" -TimeoutSec 30
-if (@($nautical.features).Count -lt 1) { throw "Nautical reference has no features." }
+$nauticalManifest = Get-Content -Raw -LiteralPath (Join-Path $root 'products/nautical/nautical.manifest.json') | ConvertFrom-Json
+if ($nautical.type -ne 'FeatureCollection' -or $nautical.features -isnot [array] -or
+    $nautical.properties.status -eq 'not-installed' -or $null -eq $nauticalManifest.features -or
+    @($nautical.features).Count -ne [int64]$nauticalManifest.features) { throw 'Nautical reference does not match its manifest.' }
 $checks.NauticalFeatures = @($nautical.features).Count
 
 $overview = Invoke-WebRequest -UseBasicParsing -Uri "$baseUrl/assets/overview/gray-earth.jpg" -TimeoutSec 20

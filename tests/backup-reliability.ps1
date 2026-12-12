@@ -20,7 +20,7 @@ function docker {
     }
     if ($backupFault -eq 'bad-query') { $global:LASTEXITCODE = 1; return }
     if ($backupFault -eq 'empty') { return '{"files":[]}' }
-    return (@{ files = @(@{ stored_path = '6a/a.jpg'; byte_size = 5; sha256 = (Get-FileHash -LiteralPath $photo).Hash }) } | ConvertTo-Json -Depth 4)
+    return (@{ counts = @{places=1; tracks=0; media=1; collections=0; referencePlaces=0}; files = @(@{ stored_path = '6a/a.jpg'; byte_size = 5; sha256 = (Get-FileHash -LiteralPath $photo).Hash }) } | ConvertTo-Json -Depth 4)
   }
   if ($args[0] -eq 'cp') {
     $copiedDumps.Add($args[1])
@@ -41,24 +41,29 @@ try {
   if ($first.FullName -eq $second.FullName -or $copiedDumps[0] -eq $copiedDumps[1]) { throw 'Same-second backups collided.' }
   foreach ($point in @($first, $second)) {
     $entries = @(Get-Content -Raw -LiteralPath (Join-Path $point.FullName 'manifest.json') | ConvertFrom-Json)
-    if ($entries.Count -ne 2 -or $entries.Path -notcontains 'media/6a/a.jpg' -or $entries.Path -notcontains 'terrasys.dump') {
+    if ($entries.Count -ne 3 -or $entries.Path -notcontains 'counts.json' -or $entries.Path -notcontains 'media/6a/a.jpg' -or $entries.Path -notcontains 'terrasys.dump') {
       throw 'Unexpected backup inventory.'
     }
     foreach ($entry in $entries) {
       if ($entry.SHA256 -ne (Get-FileHash -LiteralPath (Join-Path $point.FullName $entry.Path)).Hash) { throw 'Published a wrong digest.' }
     }
   }
-  foreach ($failure in @('deleted', 'corrupt', 'bad-query', 'busy')) {
+  foreach ($failure in @('deleted', 'corrupt', 'bad-query', 'busy', 'incomplete-offline')) {
     [IO.File]::WriteAllText($photo, 'photo')
     $backupFault = $failure
     $rejected = $false
     $held = $null
+    $offline = Join-Path $fixture 'data/restore-recovery/offline.json'
+    if ($failure -eq 'incomplete-offline') { [IO.File]::WriteAllText($offline,'{}') }
     if ($failure -eq 'busy') {
       $held = [IO.File]::Open((Join-Path $fixture 'data/restore-recovery/operation.lock'), 'Open', 'ReadWrite', 'None')
     }
     try { & $scriptPath -MirrorRoot '' -Keep 1 }
     catch { $rejected = $true }
-    finally { if ($held) { $held.Dispose() } }
+    finally {
+      if ($held) { $held.Dispose() }
+      if ($failure -eq 'incomplete-offline') { Remove-Item -LiteralPath $offline }
+    }
     if (-not $rejected -or @(Get-ChildItem -LiteralPath $points -Force -Directory).Count -ne 2) {
       throw "Failure $failure incorrectly published, pruned, or left partial data."
     }

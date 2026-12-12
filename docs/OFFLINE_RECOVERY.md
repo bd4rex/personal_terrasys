@@ -38,6 +38,8 @@ For a full drill, use an empty disposable Docker engine on the same host with ac
 
 Use `test-offline-recovery.cmd -DataOnly` with locally cached images to check a data snapshot separately. Its report records `mode=data-only`. This mode cannot certify a blank-machine restore. For older kits whose Docker references cannot be resolved after import, regenerate the image archive to record the local image IDs.
 
+The drill uses the archived map list and regional probes. New personal backups capture `counts.json` in the same snapshot as the dump. One region, an empty personal database and an explicitly empty nautical layer are valid. A complete advanced kit needs both ZIM versions named by Compose, valid elevation grids, route files and both database volumes. Automatic selection and cleanup use version 2 verification receipts. Recheck historical receipts with the current verifier and refresh old scripts. Use extraction mode for a v5 advanced kit. Create a fresh full kit if index evidence is missing.
+
 ## Verify a kit
 
 From the original TerraSys project:
@@ -64,25 +66,24 @@ D:\TerraSys\restore-offline-kit.cmd `
   -TargetDirectory D:\TerraSys-RESTORED
 ```
 
-The restore process:
+Recovery follows this sequence.
 
-1. verifies every kit file;
-2. copies the payload to the empty target directory;
-3. loads Docker images without contacting a registry;
-4. restores the packaged Nominatim and OSM Carto volumes before Compose starts;
-5. generates new local database and Nominatim passwords;
-6. starts services without rebuilding images or advanced indexes;
-7. restores the personal database and media backup selected by the verified kit metadata;
-8. runs the normal health check.
+1. Verify the manifest and check the target resources. Copy only listed files and ignore residual host settings.
+2. Verify loaded image IDs and write local image aliases with pulls disabled in `services/docker-compose.override.yml`. Keep this file for offline restarts.
+3. Check the resolved Compose volumes and mounts. Start PostGIS alone, restore the personal database and verify every referenced photo.
+4. Restore the advanced volumes and validate map hashes, routes and reverse geocoding before starting the API and web service.
+5. After health checks pass, release the recovery journal and start the worker.
+
+If `data/restore-recovery/offline.json` remains, keep the kit and target intact. Resolve the failure and repeat the same command with `-Resume`. Recovery checks the manifest digest, target settings and volume ownership. It skips an already confirmed personal import. For an interrupted standalone personal restore, use `restore-terrasys.ps1 -RecoverInterrupted`.
 
 Open `http://localhost:8080/` only after the health check succeeds.
 
 ## Manual checks after restore
 
-1. Browse Jiangsu/Anhui at overview and street zoom.
+1. Browse a region in the restored kit at overview and street zoom.
 2. Zoom out to the local world overview, locate an uninstalled region, and confirm its offline package prompt appears without enabling the online map.
-3. Open System, verify the installed Jiangsu and Anhui packs, then inspect an uninstalled catalog region without starting a download.
-4. Search for `南京` and open an OSM reference result.
+3. Open System, verify the installed region packs, then inspect an uninstalled catalog region without starting a download.
+4. Search for a town in an installed region. Open one of the results.
 5. Open a personal point and inspect its collections and photos.
 6. Export personal GeoJSON from the System tab.
 7. Import a small GPX file, then delete the temporary track.

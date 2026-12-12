@@ -127,34 +127,53 @@ async function loadInventory() {
   }
 }
 
+function publishInventory(inventory, packs) {
+  const installedIds = new Set(packs.filter((pack) => pack.installed).map((pack) => pack.id));
+  for (const packId of state.selected) {
+    if (!installedIds.has(packId)) state.selected.delete(packId);
+  }
+  state.packs = packs;
+  state.inventory = inventory;
+  state.inventoryDirty = false;
+}
+
 async function watchInventoryRefresh(previousGeneratedAt, upstreamRequest = null) {
   if (upstreamRequest) state.upstreamRequest = upstreamRequest;
-  if (state.inventoryWatcher) return state.inventoryWatcher;
-  state.inventoryWatcher = (async () => {
+  const watcher = {};
+  state.inventoryWatcher = watcher;
+  try {
     for (let attempt = 0; attempt < 150; attempt += 1) {
       await new Promise((resolve) => setTimeout(resolve, 2000));
+      if (state.inventoryWatcher !== watcher) return;
+      if (state.refreshing) continue;
       try {
-        const inventory = await api("/resources?cached=true");
+        const previous = state.inventory;
         const pending = state.upstreamRequest;
+        const inventory = await api("/resources?cached=true");
         const ready = pending
-          ? inventory.upstream?.checkedAt && inventory.upstream.checkedAt !== pending.previousCheck
+          ? inventory.upstream?.checkedAt && (pending.previousCheck
+            ? inventory.upstream.checkedAt !== pending.previousCheck : inventory.upstream.refreshed)
           : inventory.generatedAt && inventory.generatedAt !== previousGeneratedAt;
-        if (ready) {
-          state.upstreamRequest = null;
-          state.inventory = inventory;
-          state.inventoryDirty = false;
-          render();
-          showNotice(pending ? "上游版本检查完成" : "本地资源状态已刷新");
-          return;
-        }
+        if (state.inventoryWatcher !== watcher) return;
+        if (!ready || inventory.cache?.state === "stale-refreshing") continue;
+        // Read packages after the scan has published its upstream state.
+        // Version rows and bulk actions must share this snapshot.
+        const { packs } = await api("/map-packs", { cache: "no-store" });
+        if (state.inventoryWatcher !== watcher) return;
+        if (state.refreshing || state.inventory !== previous) continue;
+        publishInventory(inventory, packs);
+        state.upstreamRequest = null;
+        render();
+        showNotice(pending ? "上游版本检查完成" : "本地资源状态已刷新");
+        return;
       } catch {}
     }
+    if (state.inventoryWatcher !== watcher) return;
     showNotice(state.upstreamRequest ? "上游版本检查尚未完成，请稍后重试" : "本地资源状态刷新超时");
     state.upstreamRequest = null;
-  })().finally(() => {
-    state.inventoryWatcher = null;
-  });
-  return state.inventoryWatcher;
+  } finally {
+    if (state.inventoryWatcher === watcher) state.inventoryWatcher = null;
+  }
 }
 
 async function refresh({ upstream = false, quiet = false, freshInventory = false } = {}) {
@@ -173,20 +192,18 @@ async function refresh({ upstream = false, quiet = false, freshInventory = false
     showNotice(upstream ? "正在后台检查上游版本" : "正在后台盘点本地资源，现有页面可以继续使用");
   }
   try {
-    const upstreamStart = upstream ? await api("/resources?check_upstream=true") : null;
+    if (upstream) {
+      const start = await api("/resources?check_upstream=true");
+      watchInventoryRefresh(start.generatedAt, { previousCheck: start.upstream?.checkedAt });
+      return;
+    }
     const shouldRefreshInventory = freshInventory || state.inventoryDirty;
     const [packs, inventory, maintenance] = await Promise.all([
       api("/map-packs"),
-      upstream ? api("/resources?cached=true") : shouldRefreshInventory ? api("/resources") : loadInventory(),
+      shouldRefreshInventory ? api("/resources") : loadInventory(),
       api("/maintenance")
     ]);
-    state.inventoryDirty = false;
-    state.packs = packs.packs || [];
-    const installedIds = new Set(state.packs.filter((pack) => pack.installed).map((pack) => pack.id));
-    for (const packId of state.selected) {
-      if (!installedIds.has(packId)) state.selected.delete(packId);
-    }
-    state.inventory = inventory;
+    publishInventory(inventory, packs.packs || []);
     state.maintenance = maintenance;
     // The inventory request may have started before a fast job finished.
     if (detectJobTransitions(maintenance.jobs || [])) state.refreshPending = true;
@@ -199,9 +216,7 @@ async function refresh({ upstream = false, quiet = false, freshInventory = false
       }
     }
     render();
-    if (upstream) {
-      watchInventoryRefresh(inventory.generatedAt, { previousCheck: upstreamStart.upstream?.checkedAt });
-    } else if (["refreshing", "stale-refreshing", "building"].includes(inventory.cache?.state)) {
+    if (["refreshing", "stale-refreshing", "building"].includes(inventory.cache?.state)) {
       watchInventoryRefresh(inventory.generatedAt);
     } else if (!quiet) {
       showNotice("本地资源状态已刷新");

@@ -76,7 +76,7 @@ OSM_CARTO_URL = os.environ.get("OSM_CARTO_URL", "http://osm-carto:80").rstrip("/
 MAINTENANCE_ROOT = Path(os.environ.get("MAINTENANCE_ROOT", "/data/maintenance"))
 RESOURCE_INVENTORY_CACHE_PATH = MAINTENANCE_ROOT / "resource-inventory-cache.json"
 RESOURCE_INVENTORY_REVISION_PATH = MAINTENANCE_ROOT / "resource-inventory-revision.json"
-RESOURCE_INVENTORY_SCHEMA = 4
+RESOURCE_INVENTORY_SCHEMA = 5
 MAP_PACK_STATE_PATH = MAINTENANCE_ROOT / "map-pack-state.json"
 SHARED_INDEX_STATE_PATH = MAINTENANCE_ROOT / "shared-index-state.json"
 MAX_MEDIA_BYTES = 50 * 1024 * 1024
@@ -381,7 +381,11 @@ def capability_manifest() -> dict[str, Any] | None:
 def shared_index_scope_state() -> dict[str, Any]:
     manifest = capability_manifest() or {}
     validation = read_json_file(SHARED_INDEX_STATE_PATH) or {}
-    active_inputs = validation.get("inputs") if isinstance(validation.get("inputs"), list) else manifest.get("inputs", [])
+    active_inputs = validation.get("inputs")
+    if not isinstance(active_inputs, list):
+        # Legacy metadata is usable only when tied to the published source.
+        digest = validation.get("sourceSha256")
+        active_inputs = manifest.get("inputs", []) if digest and digest == (manifest.get("product") or {}).get("sha256") else []
     indexed_sources = {
         str(item.get("id")): str(item.get("sha256") or "")
         for item in active_inputs
@@ -419,6 +423,7 @@ def shared_index_scope_state() -> dict[str, Any]:
         "validation": validation,
         "enabledPackIds": sorted(enabled_ids),
         "indexedPackIds": sorted(indexed_ids),
+        "indexedSources": indexed_sources,
         "missingPackIds": sorted(missing_ids),
         "mismatchedPackIds": sorted(mismatched_ids),
         "extraPackIds": sorted(indexed_ids - enabled_ids),
@@ -868,12 +873,51 @@ def hgt_name(longitude: float, latitude: float) -> tuple[str, str]:
 
 
 def elevation_revision() -> str:
-    # Sync publishes this manifest after installing the grids.
+    path = ELEVATION_ROOT / "elevation.manifest.json"
     try:
-        info = (ELEVATION_ROOT / "elevation.manifest.json").stat()
+        info = path.stat()
     except FileNotFoundError:
         return "unpublished"
-    return f"{info.st_mtime_ns:x}-{info.st_size:x}-{info.st_ino:x}"
+    return grid_revision(path, info.st_mtime_ns, info.st_size, info.st_ino)
+
+
+@lru_cache(maxsize=4)
+def grid_revision(manifest: Path, *_publication: int) -> str:
+    # Scan metadata once per publication, not on each pixel or tile. A new
+    # generatedAt timestamp alone must not invalidate a complete tile pyramid.
+    signature = hashlib.sha256()
+    for grid in sorted(manifest.parent.rglob("*.hgt")):
+        try:
+            info = grid.stat()
+        except FileNotFoundError:
+            continue
+        key = (grid.relative_to(manifest.parent).as_posix(), info.st_size, info.st_mtime_ns, info.st_ino)
+        signature.update(json.dumps(key).encode())
+    return signature.hexdigest()
+
+
+_terrain_retention_lock = Lock()
+
+
+@lru_cache(maxsize=1)
+def retain_terrain_generations(root: Path, revision: str) -> None:
+    # Keep one preceding generation for in-flight reads. Only touch paths
+    # created by this cache, including the legacy stat-based generation names.
+    with _terrain_retention_lock:
+        try:
+            if revision != elevation_revision() or revision == "unpublished":
+                return
+            old = [
+                path for path in root.iterdir()
+                if path.name != revision and not path.is_symlink() and path.is_dir()
+                and re.fullmatch(r"[a-f0-9]{64}|[a-f0-9]+-[a-f0-9]+-[a-f0-9]+|unpublished", path.name)
+            ]
+            for path in sorted(old, key=lambda p: p.stat().st_mtime_ns, reverse=True)[1:]:
+                if elevation_revision() != revision:
+                    return
+                shutil.rmtree(path)
+        except OSError:
+            logging.warning("Could not prune expired terrain tiles", exc_info=True)
 
 
 @lru_cache(maxsize=12)
@@ -1074,6 +1118,11 @@ def render_terrain_pixels(z: int, x: int, y: int, revision: str) -> bytes:
 def capabilities() -> dict[str, Any]:
     manifest = capability_manifest()
     scope = shared_index_scope_state()
+    if manifest and scope["verified"] and scope["validation"].get("sourceSha256"):
+        published = scope["validation"]
+        if published["sourceSha256"] != (manifest.get("product") or {}).get("sha256"):
+            manifest = {"generatedAt": published.get("activatedAt"), "inputs": published.get("inputs", []),
+                        "product": {"sha256": published["sourceSha256"]}}
     elevation_files = sum(1 for _ in ELEVATION_ROOT.rglob("*.hgt")) if ELEVATION_ROOT.is_dir() else 0
     shared_index_usable = scope["verified"] and bool(scope["indexedPackIds"])
     return {
@@ -1189,6 +1238,7 @@ def terrain_tile(z: int, x: int, y: int) -> Response:
     if z < 0 or z > 12 or x < 0 or y < 0 or x >= 2 ** z or y >= 2 ** z:
         raise HTTPException(status_code=404, detail="Terrain tile is outside the supported grid")
     revision = elevation_revision()
+    retain_terrain_generations(TERRAIN_CACHE_ROOT, revision)
     cache_path = TERRAIN_CACHE_ROOT / revision / str(z) / str(x) / f"{y}.png"
     if cache_path.is_file():
         return FileResponse(cache_path, media_type="image/png", headers={"Cache-Control": "no-cache"})
@@ -1610,6 +1660,19 @@ def set_map_pack_enabled(pack_id: str, enabled: bool) -> dict[str, Any]:
     return preferences
 
 
+def offline_kit_revision() -> list[tuple[str, tuple[int, int], tuple[int, int], tuple[int, int]]] | None:
+    # A removable backup disk can disappear while listing maps. Keep that
+    # distinct from an empty kit directory so remounting invalidates the cache.
+    try:
+        return sorted(
+            (kit.name, file_revision(kit / "verification.json"), file_revision(kit / "manifest.json"),
+             file_revision(kit / "docker" / "terrasys-images.tar"))
+            for kit in OFFLINE_KIT_ROOT.iterdir() if not kit.name.startswith(".") and kit.is_dir()
+        )
+    except OSError:
+        return None
+
+
 def resource_inventory_revision() -> str:
     marker = read_json_file(RESOURCE_INVENTORY_REVISION_PATH) or {}
     signatures: list[tuple[str, int, int]] = []
@@ -1638,6 +1701,10 @@ def resource_inventory_revision() -> str:
             "marker": marker.get("revision"),
             "mapPacks": signatures,
             "preferences": state_signature,
+            "sharedIndex": file_revision(SHARED_INDEX_STATE_PATH),
+            "capabilityManifest": file_revision(CAPABILITY_MANIFEST_PATH),
+            "elevation": elevation_revision(),
+            "kits": offline_kit_revision(),
         },
         ensure_ascii=True,
         separators=(",", ":"),
@@ -2298,6 +2365,8 @@ def declared_file_state(
 def offline_kit_is_verified(kit_path: Path) -> bool:
     manifest_path = kit_path / "manifest.json"
     verification = read_json_file(kit_path / "verification.json") or {}
+    if verification.get("schemaVersion") != 2 or not verification.get("capabilities"):
+        return False
     if not manifest_path.is_file() or verification.get("status") != "verified":
         return False
     return str(verification.get("manifestSha256") or "").lower() == sha256_file(manifest_path)
@@ -2328,7 +2397,7 @@ def clear_cache(cache_id: str, confirm: str = Query(default="")) -> dict[str, An
         RESOURCE_INVENTORY_CACHE_PATH.unlink(missing_ok=True)
     else:
         if cache_id == "terrain-tiles":
-            for cached in (load_hgt, resolve_hgt, tile_intersects_elevation):
+            for cached in (grid_revision, retain_terrain_generations, load_hgt, resolve_hgt, tile_intersects_elevation):
                 cached.cache_clear()
         roots = {"terrain-tiles": TERRAIN_CACHE_ROOT, "build-temp": BUILD_CACHE_ROOT}
         root = roots.get(cache_id)
@@ -2353,11 +2422,14 @@ def build_resource_inventory(check_upstream: bool = False) -> dict[str, Any]:
     province_packs = [pack for pack in packs if pack["kind"] == "province"]
     current_state = current_osm_state()
     capability = capability_manifest() or {}
-    capability_ids = {
-        str(item.get("id"))
-        for item in capability.get("inputs", [])
-        if isinstance(item, dict) and item.get("id")
-    }
+    shared_scope = shared_index_scope_state()
+    capability_source_hashes = shared_scope["indexedSources"] if shared_scope["verified"] else {}
+    capability_ids = set(capability_source_hashes)
+    active_at = shared_scope["validation"].get("activatedAt")
+    if shared_scope["validation"].get("sourceSha256") == (capability.get("product") or {}).get("sha256"):
+        active_at = active_at or capability.get("generatedAt")
+    else:
+        capability = {}
     datasets_by_id = {str(item.get("id")): item for item in catalog["datasets"]}
     installed_ids = {str(pack["id"]) for pack in enabled_installed_packs}
     upstream_cache = upstream_source_states(catalog, installed_ids, check_upstream, MAINTENANCE_ROOT / "upstream-state.json")
@@ -2385,19 +2457,9 @@ def build_resource_inventory(check_upstream: bool = False) -> dict[str, Any]:
         str(pack["id"]): str(pack.get("sourceSha256") or "")
         for pack in enabled_installed_packs
     }
-    capability_source_hashes = {
-        str(item.get("id")): str(item.get("sha256") or "")
-        for item in capability.get("inputs", [])
-        if isinstance(item, dict) and item.get("id")
-    }
     capability_pack_ids: set[str] = set()
     for capability_id in capability_ids:
-        source_matches = (
-            installed_source_hashes.get(capability_id) == capability_source_hashes.get(capability_id)
-            if capability_source_hashes
-            else capability_id in installed_ids
-        )
-        if not source_matches:
+        if not capability_source_hashes[capability_id] or installed_source_hashes.get(capability_id) != capability_source_hashes[capability_id]:
             continue
         capability_pack_ids.add(capability_id)
         dataset = datasets_by_id.get(capability_id, {})
@@ -2542,10 +2604,12 @@ def build_resource_inventory(check_upstream: bool = False) -> dict[str, Any]:
         path for path in offline_kit_directories if not path.name.endswith(".failed") and offline_kit_is_verified(path)
     ]
     verified_offline_kits = len(verified_paths)
-    rebuild_ready_kits = sum(
-        1 for path in verified_paths if (read_json_file(path / "verification.json") or {}).get("rebuildReady") is True
-        and (path / "docker" / "terrasys-images.tar").is_file()
-    )
+    rebuild_ready_kits = 0
+    for path in verified_paths:
+        receipt = read_json_file(path / "verification.json") or {}
+        if (receipt.get("rebuildReady") is True and "rebuild-ready" in (receipt.get("capabilities") or [])
+                and (path / "docker" / "terrasys-images.tar").is_file()):
+            rebuild_ready_kits += 1
     failed_offline_kits = sum(1 for path in offline_kit_directories if path.name.endswith(".failed"))
     unverified_offline_kits = max(0, len(offline_kit_directories) - verified_offline_kits - failed_offline_kits)
     routing_core_bytes = routing_usage["bytes"]
@@ -2652,7 +2716,6 @@ def build_resource_inventory(check_upstream: bool = False) -> dict[str, Any]:
             travel_state["path"],
         ]
     )
-    shared_scope = shared_index_scope_state()
     with ThreadPoolExecutor(max_workers=4, thread_name_prefix="resource-service") as executor:
         service_futures = {
             "geocoder": executor.submit(upstream_available, NOMINATIM_URL, "/status"),
@@ -2723,7 +2786,7 @@ def build_resource_inventory(check_upstream: bool = False) -> dict[str, Any]:
             "name": "设置与维护",
             "items": [
                 {"id": "backups", "name": "本地备份", "icon": "archive", "bytes": backup_usage["bytes"], "files": backup_usage["files"], "status": "ready", "subtitle": "数据库、媒体与校验清单"},
-                {"id": "offline-kits", "name": "完整恢复包", "icon": "hard-drive-download", "bytes": offline_kit_usage_value["bytes"], "files": offline_kit_usage_value["files"], "status": "warning" if not rebuild_ready_kits or failed_offline_kits or unverified_offline_kits else "ready", "subtitle": f"{len(offline_kit_directories)} 个恢复包 · {rebuild_ready_kits} 个含重建镜像 · {verified_offline_kits} 个已验证 · {unverified_offline_kits} 个未验证 · {failed_offline_kits} 个失败"},
+                {"id": "offline-kits", "name": "完整恢复包", "icon": "hard-drive-download", "bytes": offline_kit_usage_value["bytes"], "files": offline_kit_usage_value["files"], "status": "warning" if not rebuild_ready_kits or failed_offline_kits or unverified_offline_kits else "ready", "subtitle": f"{len(offline_kit_directories)} 个恢复包 · {rebuild_ready_kits} 个可重建 · {verified_offline_kits} 个已验证 · {unverified_offline_kits} 个待验证 · {failed_offline_kits} 个失败"},
                 {"id": "web-assets", "name": "地图字体与界面资源", "icon": "languages", "bytes": web_usage["bytes"], "files": web_usage["files"], "status": "ready", "subtitle": "字形、图标、脚本与样式"},
                 {"id": "regenerable-caches", "name": "可再生缓存", "icon": "layers", "bytes": terrain_cache_usage["bytes"] + build_cache_usage["bytes"], "files": terrain_cache_usage["files"] + build_cache_usage["files"], "status": "cache", "subtitle": "地形瓦片、构建临时文件与资源盘点缓存"},
             ],
@@ -2766,14 +2829,14 @@ def build_resource_inventory(check_upstream: bool = False) -> dict[str, Any]:
             "name": "搜索与路线共享索引",
             "type": "capability-index",
             "bytes": int(capability.get("product", {}).get("bytes", 0) or 0),
-            "installedVersion": capability.get("generatedAt"),
+            "installedVersion": active_at,
             "availableVersion": current_state.get("timestamp"),
-            "updateAvailable": capability_ids != installed_ids or capability_source_hashes != installed_source_hashes or not shared_scope["verified"],
-            "statusKind": "rebuild" if capability_ids != installed_ids or capability_source_hashes != installed_source_hashes or not shared_scope["verified"] else "current",
-            "reason": "地图包集合或源数据摘要已变化，需要重建本地派生索引" if capability_ids != installed_ids or capability_source_hashes != installed_source_hashes else ("当前服务可用，但缺少蓝绿候选版本的完整验证凭据" if not shared_scope["verified"] else "共享索引与已安装地图包一致并已完整验证"),
+            "updateAvailable": not shared_scope["current"] or not shared_scope["verified"],
+            "statusKind": "rebuild" if not shared_scope["current"] or not shared_scope["verified"] else "current",
+            "reason": "地图包集合或源数据摘要已变化，需要重建本地派生索引" if not shared_scope["current"] else ("当前服务可用，但缺少蓝绿候选版本的完整验证凭据" if not shared_scope["verified"] else "共享索引与已安装地图包一致并已完整验证"),
             "lastCheckedAt": upstream_cache.get("checkedAt"),
             "sourceUpdatedAt": current_state.get("timestamp"),
-            "builtAt": capability.get("generatedAt"),
+            "builtAt": active_at,
             "nextCheckAt": None,
             "heavy": True,
             "command": "D:\\TerraSys\\rebuild-shared-indexes.cmd -ConfirmRebuild",
@@ -3113,7 +3176,9 @@ def create_maintenance_job(payload: MaintenanceJobInput) -> dict[str, Any]:
         return enqueue_maintenance_job(payload)
 
 
-def enqueue_maintenance_job(payload: MaintenanceJobInput) -> dict[str, Any]:
+def enqueue_maintenance_job(
+    payload: MaintenanceJobInput, *, retry_target: str | None = None, follow_up_origin: str | None = None,
+) -> dict[str, Any]:
     resource_id = payload.resourceId
     action = payload.action
     catalog = map_catalog()
@@ -3131,8 +3196,21 @@ def enqueue_maintenance_job(payload: MaintenanceJobInput) -> dict[str, Any]:
             minimum_version = 4 if action == "rollback" else 2
             if not worker.get("online") or int(worker.get("schemaVersion") or 0) < minimum_version:
                 raise HTTPException(status_code=409, detail="Maintenance worker must be restarted before this action is available")
-        if action == "rollback" and not pack.get("rollbackReady"):
-            raise HTTPException(status_code=409, detail="No complete rollback version is available")
+        if action == "rollback":
+            current = MAP_PACK_ROOT / f"{resource_id}.manifest.json"
+            previous = MAP_PACK_ROOT / f"{resource_id}.previous.manifest.json"
+            try:
+                if retry_target and sha256_file(current) == retry_target:
+                    # Reconcile follow-up tasks without swapping the versions again.
+                    target_digest = retry_target
+                elif pack.get("rollbackReady"):
+                    target_digest = sha256_file(previous)
+                    if retry_target and target_digest != retry_target:
+                        raise HTTPException(status_code=409, detail="Original rollback target has expired")
+                else:
+                    raise HTTPException(status_code=409, detail="No complete rollback version is available")
+            except FileNotFoundError as exc:
+                raise HTTPException(status_code=409, detail="Rollback version changed") from exc
         if action == "update":
             dataset = next((item for item in catalog["datasets"] if str(item.get("id")) == resource_id), {})
             profile = dataset.get("sourceProfile", {}) if isinstance(dataset.get("sourceProfile"), dict) else {}
@@ -3168,6 +3246,8 @@ def enqueue_maintenance_job(payload: MaintenanceJobInput) -> dict[str, Any]:
         if existing.get("resourceId") != resource_id or existing.get("status") not in {"queued", "running"}:
             continue
         if existing.get("action") == action:
+            if retry_target and existing.get("targetManifestSha256") != retry_target:
+                raise HTTPException(status_code=409, detail="A different rollback is pending")
             return existing
         raise HTTPException(status_code=409, detail="该资源已有其他维护任务，完成或取消后才能执行新操作")
 
@@ -3195,11 +3275,9 @@ def enqueue_maintenance_job(payload: MaintenanceJobInput) -> dict[str, Any]:
         "logFile": f"logs/{job_id}.log",
     }
     if action == "rollback":
-        target = MAP_PACK_ROOT / f"{resource_id}.previous.manifest.json"
-        try:
-            job["targetManifestSha256"] = sha256_file(target)
-        except FileNotFoundError as exc:
-            raise HTTPException(status_code=409, detail="Rollback version changed") from exc
+        job["targetManifestSha256"] = target_digest
+        if follow_up_origin:
+            job["followUpOriginId"] = follow_up_origin
     write_json_file(MAINTENANCE_ROOT / "jobs" / f"{job_id}.json", job)
     return job
 
@@ -3234,11 +3312,13 @@ def retry_maintenance_job(job_id: str) -> dict[str, Any]:
         raise HTTPException(status_code=409, detail="Only failed or cancelled jobs can be retried")
     resource_id = str(job.get("resourceId") or "")
     action = str(job.get("action") or "")
-    return create_maintenance_job(MaintenanceJobInput(
-        resourceId=resource_id,
-        action=action,
-        confirmToken=resource_id if action == "remove" else None,
-    ))
+    target = job.get("targetManifestSha256") if action == "rollback" else None
+    if action == "rollback" and not re.fullmatch(r"[a-f0-9]{64}", str(target or "")):
+        raise HTTPException(status_code=409, detail="Missing rollback identity. Select a version again.")
+    with MAINTENANCE_ENQUEUE_LOCK:
+        return enqueue_maintenance_job(MaintenanceJobInput(
+            resourceId=resource_id, action=action, confirmToken=resource_id if action == "remove" else None,
+        ), retry_target=target, follow_up_origin=job.get("followUpOriginId") or job_id)
 
 
 @app.post("/map-packs/{pack_id}/verify", status_code=202)

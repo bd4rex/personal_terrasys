@@ -18,8 +18,9 @@ for ($attempt = 0; $attempt -lt 10; $attempt++) {
   Start-Sleep -Seconds 1
 }
 
-if (Test-Path -LiteralPath (Join-Path $maintenanceRoot 'shared-index-switch.json')) {
-  throw 'Shared index activation is in progress. Retry shutdown after the switch completes.'
+if ((Test-Path -LiteralPath (Join-Path $maintenanceRoot 'shared-index-switch.json')) -or
+    (Test-Path -LiteralPath (Join-Path $maintenanceRoot 'osm-carto-switch.json'))) {
+  throw 'Map service activation is in progress. Retry shutdown after the switch completes.'
 }
 
 if (-not (Get-Command docker -ErrorAction SilentlyContinue)) {

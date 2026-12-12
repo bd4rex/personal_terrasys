@@ -1,143 +1,147 @@
 param(
-  [Parameter(Mandatory = $true)]
-  [string]$KitDirectory,
-  [Parameter(Mandatory = $true)]
-  [string]$TargetDirectory,
+  [Parameter(Mandatory=$true)][string]$KitDirectory,
+  [Parameter(Mandatory=$true)][string]$TargetDirectory,
   [switch]$SkipImageLoad,
-  [switch]$PrepareOnly
+  [switch]$PrepareOnly,
+  [switch]$Resume
 )
 
-$ErrorActionPreference = "Stop"
-$kit = (Resolve-Path -LiteralPath $KitDirectory).Path.TrimEnd('\')
-$payload = Join-Path $kit "payload\TerraSys"
-$imageArchive = Join-Path $kit "docker\terrasys-images.tar"
-$dockerDirectory = Join-Path $kit "docker"
-$kitInfoPath = Join-Path $kit "kit-info.json"
-if (-not (Test-Path -LiteralPath $payload -PathType Container)) {
-  throw "Offline-kit payload is missing: $payload"
+$ErrorActionPreference = 'Stop'
+if ($Resume -and $PrepareOnly) { throw 'Resume is for full recovery only.' }
+$kit = (Resolve-Path -LiteralPath $KitDirectory).Path
+$target = [IO.Path]::GetFullPath($TargetDirectory).TrimEnd([char[]]@('\','/'))
+$payload = Join-Path $kit 'payload/TerraSys'
+$dockerDirectory = Join-Path $kit 'docker'
+$manifestPath = Join-Path $kit 'manifest.json'
+if (-not (Test-Path -LiteralPath $payload -PathType Container)) { throw "Offline-kit payload is missing: $payload" }
+if (-not $Resume -and (Test-Path -LiteralPath $target) -and @(Get-ChildItem -LiteralPath $target -Force).Count) {
+  throw "Target directory must be empty: $target"
 }
 
-& (Join-Path $PSScriptRoot "verify-offline-kit.ps1") -KitDirectory $kit | Out-Host
-$kitInfo = Get-Content -Raw -LiteralPath $kitInfoPath | ConvertFrom-Json
-if (-not $SkipImageLoad -and (-not $kitInfo.includesDockerImages -or -not (Test-Path -LiteralPath $imageArchive -PathType Leaf))) {
-  throw "This kit has no Docker image archive. Use a complete kit or supply images separately with -SkipImageLoad."
+# Use the verified manifest as the sole source of copy instructions. In
+# particular, a previously used payload directory may contain a local .env.
+$manifestHash = (Get-FileHash -LiteralPath $manifestPath).Hash
+$verification = & (Join-Path $PSScriptRoot 'verify-offline-kit.ps1') -KitDirectory $kit -NoReceipt
+$kitInfo = Get-Content -Encoding UTF8 -Raw -LiteralPath (Join-Path $kit 'kit-info.json') | ConvertFrom-Json
+$entries = Get-Content -Encoding UTF8 -Raw -LiteralPath $manifestPath | ConvertFrom-Json
+if ((Get-FileHash -LiteralPath $manifestPath).Hash -ne $manifestHash) { throw 'The kit changed during verification.' }
+$comparison = if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) { [StringComparer]::OrdinalIgnoreCase } else { [StringComparer]::Ordinal }
+$files = [Collections.Generic.Dictionary[string,object]]::new($comparison)
+foreach ($entry in $entries) {
+  $name = ([string]$entry.Path).Replace('\','/')
+  if (-not $name.StartsWith('payload/TerraSys/', [StringComparison]::Ordinal)) { continue }
+  $relative = $name.Substring('payload/TerraSys/'.Length)
+  if ($relative -match '^(?:services/)?(?:\.env|(?:docker-)?compose\.override\.ya?ml)$' -or
+      $relative -match '^data/restore-recovery/' -or $files.ContainsKey($relative)) {
+    throw "Unexpected host state or conflicting path in recovery payload: $relative"
+  }
+  $files[$relative] = $entry
+}
+if (-not $files.Count) { throw 'The recovery manifest has no project files.' }
+if (-not $SkipImageLoad -and -not $kitInfo.includesDockerImages) {
+  throw 'This kit has no Docker image archive. Supply images separately with -SkipImageLoad.'
 }
 
-if (-not $PrepareOnly) {
-  $checks = Join-Path $PSScriptRoot 'recovery-checks.ps1'
-  if (-not (Test-Path -LiteralPath $checks)) { $checks = Join-Path $payload 'scripts/recovery-checks.ps1' }
-  . $checks
-  Assert-TerraSysEmptyRecoveryEngine
-  if ($kitInfo.advancedCapabilities -and (-not $kitInfo.nominatimIndexIncluded -or -not $kitInfo.osmCartoIncluded)) {
-    throw 'Advanced recovery requires both Nominatim and Carto snapshots. Use -PrepareOnly to extract a partial kit.'
+function Copy-VerifiedPayload {
+  foreach ($relative in $files.Keys) {
+    $file = Join-Path $payload $relative
+    $destination = Join-Path $target $relative
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $destination) | Out-Null
+    Copy-Item -LiteralPath $file -Destination $destination -Force
+    if ((Get-FileHash -LiteralPath $destination).Hash -ne $files[$relative].SHA256) {
+      throw "Restored file checksum mismatch: $relative"
+    }
   }
 }
 
-$target = [IO.Path]::GetFullPath($TargetDirectory).TrimEnd('\')
-if (Test-Path -LiteralPath $target) {
-  if (@(Get-ChildItem -LiteralPath $target -Force).Count -gt 0) {
-    throw "Target directory must be empty: $target"
+function Request-IndexValidation {
+  if ($kitInfo.advancedCapabilities -and [int]$kitInfo.schemaVersion -ge 6) {
+    $maintenance = Join-Path $target 'data/maintenance'
+    New-Item -ItemType Directory -Force -Path $maintenance | Out-Null
+    $request = @{ volume = 'services_terrasys_nominatim_data'; attempts = 120 }
+    [IO.File]::WriteAllText((Join-Path $maintenance 'validate-shared-index.json'), ($request | ConvertTo-Json), [Text.UTF8Encoding]::new($false))
   }
-}
-else {
-  New-Item -ItemType Directory -Force -Path $target | Out-Null
 }
 
-foreach ($item in Get-ChildItem -LiteralPath $payload -Force) {
-  Copy-Item -LiteralPath $item.FullName -Destination $target -Recurse -Force
-}
-
-if (-not $SkipImageLoad) {
-  if (-not (Get-Command docker -ErrorAction SilentlyContinue)) {
-    throw "Docker is required to load the offline images."
-  }
-  if (-not (Test-Path -LiteralPath $imageArchive -PathType Leaf)) {
-    throw "Docker image archive is missing: $imageArchive"
-  }
-  docker load --input $imageArchive | Out-Host
-  if ($LASTEXITCODE -ne 0) { throw "Loading offline Docker images failed." }
-}
-
-if ($kitInfo.advancedCapabilities) {
-  . (Join-Path $target 'scripts/shared-index-support.ps1')
-  $maintenance = Join-Path $target 'data/maintenance'
-  New-Item -ItemType Directory -Force -Path $maintenance | Out-Null
-  Write-TerraSysMapJournal (Join-Path $maintenance 'validate-shared-index.json') @{
-    volume = 'services_terrasys_nominatim_data'; attempts = 120
-  }
-}
 if ($PrepareOnly) {
+  # Legacy extraction has no dependency on the archived script version.
+  Copy-VerifiedPayload
+  if (-not $SkipImageLoad) {
+    docker load --input (Join-Path $dockerDirectory 'terrasys-images.tar') | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw 'Loading offline Docker images failed.' }
+  }
+  Request-IndexValidation
   Write-Host "Offline payload restored to: $target"
-  Write-Host "Services and the Nominatim volume were not started because -PrepareOnly was supplied."
-  exit 0
+  Write-Host 'No services or volumes were started.'
+  return
 }
 
-if ($kitInfo.nominatimIndexIncluded) {
-  $nominatimArchive = Join-Path $kit ([string]$kitInfo.nominatimIndexArchive).Replace('/', '\')
-  if (-not (Test-Path -LiteralPath $nominatimArchive -PathType Leaf)) {
-    throw "Nominatim index archive is missing: $nominatimArchive"
-  }
-  $projectName = (Split-Path (Join-Path $target "services") -Leaf).ToLowerInvariant() -replace '[^a-z0-9_-]', ''
-  $nominatimVolume = "${projectName}_terrasys_nominatim_data"
-  docker volume inspect $nominatimVolume *> $null
-  if ($LASTEXITCODE -eq 0) {
-    $entryCount = ((docker run --rm -v "${nominatimVolume}:/target:ro" `
-      postgis/postgis@sha256:1d95a92144c40198b46908fd92ac365e85d35eaf31bfc36f06c2c09a090c0538 `
-      sh -c 'find /target -mindepth 1 -maxdepth 1 | head -1 | wc -l') -join "").Trim()
-    if ($entryCount -ne "0") { throw "Refusing to overwrite non-empty Docker volume: $nominatimVolume" }
+if (-not $verification.ProjectComplete -or ($kitInfo.advancedCapabilities -and -not $verification.AdvancedReady)) {
+  throw 'Full restore requires a complete project and all declared capabilities. Use -PrepareOnly for extraction.'
+}
+# The standalone kit entry point lives outside the payload. Load only helpers
+# known to be covered by the verified manifest.
+. (Join-Path $payload 'scripts/recovery-checks.ps1')
+. (Join-Path $payload 'scripts/recovery-images.ps1')
+. (Join-Path $payload 'scripts/map-version-utils.ps1')
+$journal = Join-Path $target 'data/restore-recovery/offline.json'
+if ($Resume) {
+  if (-not (Test-Path -LiteralPath $journal -PathType Leaf)) { throw 'This target has no offline recovery to resume.' }
+  Assert-TerraSysRecoveryEnvironment
+}
+else { Assert-TerraSysEmptyRecoveryEngine }
+
+$lease = Enter-TerraSysServiceStart $target -ForRestore
+try {
+  if ($Resume) {
+    $recovery = Get-Content -Encoding UTF8 -Raw -LiteralPath $journal | ConvertFrom-Json
+    if ($recovery.schemaVersion -ne 1 -or $recovery.manifest -ne $manifestHash -or $recovery.id -notmatch '^[a-f0-9]{32}$' -or
+        $recovery.target -cne $target -or $recovery.databaseBackup -ne $kitInfo.databaseBackup) {
+      throw 'The recovery journal does not match this kit and target.'
+    }
+    if ($recovery.copied) {
+      # Never execute a changed helper or compose definition from a partial
+      # install. The database import revalidates its own dump and media.
+      foreach ($relative in $files.Keys) {
+        if ($relative -notmatch '^(scripts|services|config|web/config|backups)/') { continue }
+        $path = Join-Path $target $relative
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf) -or (Get-FileHash -LiteralPath $path).Hash -ne $files[$relative].SHA256) {
+          throw "Restored file changed before resume: $relative"
+        }
+      }
+    }
+    $envPath = Join-Path $target 'services/.env'
+    if ($recovery.envHash -and (-not (Test-Path -LiteralPath $envPath) -or (Get-FileHash -LiteralPath $envPath).Hash -ne $recovery.envHash)) {
+      throw 'Recovery environment changed before resume.'
+    }
   }
   else {
-    docker volume create $nominatimVolume | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "Creating the Nominatim recovery volume failed." }
+    $recovery = [ordered]@{
+      schemaVersion=1; id=[guid]::NewGuid().ToString('N'); manifest=$manifestHash; target=$target
+      databaseBackup=$kitInfo.databaseBackup; advanced=[bool]$kitInfo.advancedCapabilities
+      copied=$false; images=$null; envHash=$null; nominatimRestored=$false; cartoRestored=$false; personalRestored=$false
+    }
+    Write-TerraSysMapJournal $journal $recovery
   }
-  Write-Host "Restoring the offline Nominatim index..."
-  docker run --rm -v "${nominatimVolume}:/target" -v "${dockerDirectory}:/backup:ro" `
-    postgis/postgis@sha256:1d95a92144c40198b46908fd92ac365e85d35eaf31bfc36f06c2c09a090c0538 `
-    tar -C /target -xzf "/backup/$([IO.Path]::GetFileName($nominatimArchive))"
-  if ($LASTEXITCODE -ne 0) { throw "Restoring the Nominatim index failed." }
-}
+  if (-not $recovery.copied) {
+    Copy-VerifiedPayload
+    $recovery.copied = $true
+    Write-TerraSysMapJournal $journal $recovery
+  }
+  $skipLoad = $SkipImageLoad -or [bool]$recovery.images
+  $loaded = Initialize-TerraSysRecoveryImages -Kit $kit -Info $kitInfo -Verification $verification -Restore -SkipImageLoad:$skipLoad
+  if ($recovery.images) {
+    foreach ($key in $loaded.PSObject.Properties.Name) {
+      if ($loaded.$key -ne $recovery.images.$key) { throw "Image changed during recovery: $key" }
+    }
+  }
+  $recovery.images = $loaded
+  Set-TerraSysRecoveryImages -Root $target -Images $loaded -RecoveryId $recovery.id
+  Write-TerraSysMapJournal $journal $recovery
 
-if ($kitInfo.osmCartoIncluded) {
-  $cartoArchive = Join-Path $kit ([string]$kitInfo.osmCartoArchive).Replace('/', '\')
-  if (-not (Test-Path -LiteralPath $cartoArchive -PathType Leaf)) {
-    throw "OSM Carto database archive is missing: $cartoArchive"
-  }
-  $cartoVolume = "terrasys_osm_carto_data"
-  docker volume inspect $cartoVolume *> $null
-  if ($LASTEXITCODE -eq 0) {
-    $entryCount = ((docker run --rm -v "${cartoVolume}:/target:ro" `
-      postgis/postgis@sha256:1d95a92144c40198b46908fd92ac365e85d35eaf31bfc36f06c2c09a090c0538 `
-      sh -c 'find /target -mindepth 1 -maxdepth 1 | head -1 | wc -l') -join "").Trim()
-    if ($entryCount -ne "0") { throw "Refusing to overwrite non-empty Docker volume: $cartoVolume" }
-  }
-  else {
-    docker volume create $cartoVolume | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "Creating the OSM Carto recovery volume failed." }
-  }
-  Write-Host "Restoring the offline OSM Carto database..."
-  docker run --rm -v "${cartoVolume}:/target" -v "${dockerDirectory}:/backup:ro" `
-    postgis/postgis@sha256:1d95a92144c40198b46908fd92ac365e85d35eaf31bfc36f06c2c09a090c0538 `
-    tar -C /target -xzf "/backup/$([IO.Path]::GetFileName($cartoArchive))"
-  if ($LASTEXITCODE -ne 0) { throw "Restoring the OSM Carto database failed." }
-  $cartoManifest = Join-Path $target 'products/osm-carto/osm-carto.manifest.json'
-  $cartoMetadata = Get-Content -Raw -LiteralPath $cartoManifest | ConvertFrom-Json
-  if ($cartoMetadata.storage) {
-    $cartoMetadata.storage | Add-Member -NotePropertyName databaseVolume -NotePropertyValue $cartoVolume -Force
-    [IO.File]::WriteAllText($cartoManifest, ($cartoMetadata | ConvertTo-Json -Depth 12), [Text.UTF8Encoding]::new($false))
-  }
+  Request-IndexValidation
+  & (Join-Path $target 'scripts/start-terrasys.ps1') -NoBuild -RecoveryLease $lease -RecoveryKit $kit
 }
-
-Assert-TerraSysEmptyRecoveryEngine
-& (Join-Path $target "scripts\start-terrasys.ps1") -NoBuild
-$backupRoot = Join-Path $target "backups"
-$latestBackup = if ($kitInfo.PSObject.Properties['databaseBackup'] -and $kitInfo.databaseBackup) {
-  Get-Item -LiteralPath (Join-Path $backupRoot ([string]$kitInfo.databaseBackup))
-} else {
-  Get-ChildItem -LiteralPath $backupRoot -Directory | Sort-Object Name -Descending | Select-Object -First 1
-}
-if (-not $latestBackup) { throw "The restored payload contains no database backup." }
-& (Join-Path $target "scripts\restore-terrasys.ps1") -BackupDirectory $latestBackup.FullName
-& (Join-Path $target "scripts\health-check.ps1") | Out-Host
+finally { $lease.Dispose() }
 
 Write-Host "Offline TerraSys recovery completed: $target"
-Write-Host "Map: http://localhost:8080/"

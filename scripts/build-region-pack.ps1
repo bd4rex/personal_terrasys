@@ -196,7 +196,7 @@ try {
     -MissingRelationMembers $sourceReferenceIntegrity.missingRelationMembers `
     -MaxMissingReferences $sourceReferenceIntegrity.maximumMissingReferences
   & (Join-Path $PSScriptRoot "build-region-details.ps1") -PackId $PackId `
-    -MaintenanceJobId $MaintenanceJobId -ManifestPath $manifestStaged -DeferCleanup
+    -MaintenanceJobId $MaintenanceJobId -ManifestPath $manifestStaged -PackLock $mapOperationLock -DeferCleanup
   Invoke-TerraSysMapActivation -ProductRoot $outputRoot -PackId $PackId `
     -CandidateProduct $outputStaged -CandidateManifest $manifestStaged
   try { Remove-TerraSysUnusedMapDetails -ProductRoot $outputRoot -PackId $PackId }

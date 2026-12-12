@@ -11,7 +11,7 @@ if (-not (Test-Path -LiteralPath $manifestPath)) {
   throw "Offline-kit manifest is missing: $manifestPath"
 }
 
-$parsedManifest = Get-Content -Raw -LiteralPath $manifestPath | ConvertFrom-Json
+$parsedManifest = Get-Content -Encoding UTF8 -Raw -LiteralPath $manifestPath | ConvertFrom-Json
 $entries = @($parsedManifest)
 if ($entries.Count -lt 1) { throw "Offline-kit manifest is empty." }
 $verificationPath = Join-Path $kit "verification.json"
@@ -20,12 +20,16 @@ if (-not $NoReceipt -and (Test-Path -LiteralPath $verificationPath)) {
 }
 $kitInfoPath = Join-Path $kit "kit-info.json"
 if (-not (Test-Path -LiteralPath $kitInfoPath -PathType Leaf)) { throw "Offline-kit metadata is missing." }
-$kitInfo = Get-Content -Raw -LiteralPath $kitInfoPath | ConvertFrom-Json
+$kitInfo = Get-Content -Encoding UTF8 -Raw -LiteralPath $kitInfoPath | ConvertFrom-Json
 
 $verifiedBytes = [int64]0
 $byPath = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
 foreach ($entry in $entries) {
   $relative = ([string]$entry.Path).Replace('\', '/')
+  if ($relative -match '^payload/TerraSys/(?:services/)?(?:\.env|(?:docker-)?compose\.override\.ya?ml)$') {
+    throw "Host configuration must not be included in an offline kit: $relative"
+  }
+  if ($relative -match '^payload/TerraSys/data/restore-recovery/') { throw "Unexpected recovery state in kit: $relative" }
   $segments = @($relative.Split('/'))
   if ([IO.Path]::IsPathRooted($relative) -or $relative.Contains(':') -or
       $segments.Count -lt 1 -or $segments -contains '..' -or $segments -contains '.' -or
@@ -59,7 +63,7 @@ if ([int]$kitInfo.schemaVersion -ge 5 -or $backupName) {
   $backupPrefix = "payload/TerraSys/backups/$backupName/"
   $innerPath = $backupPrefix + 'manifest.json'
   if (-not $byPath.ContainsKey($innerPath)) { throw "Personal backup manifest is missing: $innerPath" }
-  $inner = @(Get-Content -Raw -LiteralPath (Join-Path $kit $innerPath) | ConvertFrom-Json)
+  $inner = Get-Content -Encoding UTF8 -Raw -LiteralPath (Join-Path $kit $innerPath) | ConvertFrom-Json
   $innerPaths = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
   foreach ($file in $inner) {
     $relative = ([string]$file.Path).Replace('\', '/')
@@ -85,7 +89,7 @@ $includesDockerImages = $kitInfo.PSObject.Properties['includesDockerImages'] -an
 if ([int]$kitInfo.schemaVersion -ge 5) {
   $contractEntry = "payload/TerraSys/config/offline-kit.json"
   if (-not ($entries.Path -contains $contractEntry)) { throw "Offline-kit build contract is missing: $contractEntry" }
-  $contract = Get-Content -Raw -LiteralPath (Join-Path $kit $contractEntry) | ConvertFrom-Json
+  $contract = Get-Content -Encoding UTF8 -Raw -LiteralPath (Join-Path $kit $contractEntry) | ConvertFrom-Json
   if ([int]$contract.schemaVersion -ne 1 -or @($contract.requiredFiles).Count -lt 1 -or
       -not $contract.PSObject.Properties['images'] -or @($contract.images.PSObject.Properties).Count -lt 1) {
     throw "Offline-kit build contract is invalid."
@@ -94,7 +98,20 @@ if ([int]$kitInfo.schemaVersion -ge 5) {
     $requiredEntry = "payload/TerraSys/$relative"
     if (-not ($entries.Path -contains $requiredEntry)) { throw "Rebuild-ready offline-kit payload is incomplete: $requiredEntry" }
   }
+  # Older contracts do not require the files used by the new recovery path.
+  # Keep extraction possible, but never use such a kit to displace a complete one.
   $projectComplete = $true
+  foreach ($helper in @('recovery-checks','recovery-images','shared-index-support','index-probes','index-candidate',
+      'carto-switch','start-terrasys','restore-terrasys','map-version-utils','health-check','migrate-terrasys','catalog-utils')) {
+    if (-not $byPath.ContainsKey("payload/TerraSys/scripts/$helper.ps1")) { $projectComplete = $false }
+  }
+  foreach ($startup in @('start-terrasys','restore-terrasys')) {
+    $scriptName = "payload/TerraSys/scripts/$startup.ps1"
+    if (-not $byPath.ContainsKey($scriptName) -or
+        -not (Select-String -LiteralPath (Join-Path $kit $scriptName) -SimpleMatch '$RecoveryLease' -Quiet)) {
+      $projectComplete = $false
+    }
+  }
   if ($includesDockerImages) {
     $inventory = if ($kitInfo.PSObject.Properties['dockerImages']) { @($kitInfo.dockerImages) } else { @() }
     # Keep the top-level verifier standalone; do not execute scripts from the kit payload.
@@ -119,17 +136,18 @@ if ([int]$kitInfo.schemaVersion -ge 5) {
         }
       }
     }
-    $imagesComplete = $true
+    $imagesComplete = [int]$kitInfo.schemaVersion -lt 6 -or
+      ($kitInfo.PSObject.Properties['dockerImageIds'] -and $kitInfo.dockerImageIds)
   }
 }
 else {
   Write-Warning "Legacy offline kit: existing files are verified, but Linux entry points and rebuild inputs are not guaranteed. Refresh the kit to validate rebuild completeness."
 }
-if ($includesDockerImages -and -not ($entries.Path -contains "docker/terrasys-images.tar")) {
+if ($includesDockerImages -and (-not $byPath.ContainsKey("docker/terrasys-images.tar") -or [int64]$byPath["docker/terrasys-images.tar"].Bytes -le 0)) {
   throw "Offline-kit metadata references a missing Docker image archive."
 }
-$rebuildReady = $projectComplete -and $imagesComplete -and
-  (-not $kitInfo.advancedCapabilities -or ($kitInfo.nominatimIndexIncluded -and $kitInfo.osmCartoIncluded))
+$rebuildReady = $projectComplete -and $imagesComplete
+$advancedReady = $false
 
 if ($kitInfo.advancedCapabilities) {
   foreach ($relative in @(
@@ -141,7 +159,7 @@ if ($kitInfo.advancedCapabilities) {
     if (-not ($entries.Path -contains $relative)) { throw "Advanced offline-kit payload is incomplete: $relative" }
   }
 }
-if (@($kitInfo.operationalResources).Count) {
+if ($kitInfo.PSObject.Properties['operationalResources'] -and @($kitInfo.operationalResources).Count) {
   foreach ($relative in @(
     "payload/TerraSys/web/assets/overview/overview.manifest.json",
     "payload/TerraSys/products/weather/latest.geojson",
@@ -150,21 +168,42 @@ if (@($kitInfo.operationalResources).Count) {
     "payload/TerraSys/products/nautical/nautical.manifest.json",
     "payload/TerraSys/products/encyclopedia/travel-guide.manifest.json"
   )) {
-    if (-not ($entries.Path -contains $relative)) { throw "Operational offline-kit payload is incomplete: $relative" }
+    if (-not $byPath.ContainsKey($relative) -or [int64]$byPath[$relative].Bytes -le 0) { throw "Operational offline-kit payload is incomplete: $relative" }
   }
-  $wikipedia = @($entries.Path | Where-Object { $_ -like "payload/TerraSys/products/encyclopedia/wikipedia_zh_all_*.zim" })
-  $wikivoyage = @($entries.Path | Where-Object { $_ -like "payload/TerraSys/products/encyclopedia/wikivoyage_zh_all_*.zim" })
-  if ($wikipedia.Count -lt 1 -or $wikivoyage.Count -lt 1) {
-    throw "Operational offline-kit knowledge archives are incomplete."
+  if ([int]$kitInfo.schemaVersion -ge 6) {
+    foreach ($overlay in @(
+      @('weather/weather.manifest.json','weather/latest.geojson','locations'),
+      @('nautical/nautical.manifest.json','nautical/seamarks.geojson','features')
+    )) {
+      $base = 'payload/TerraSys/products/'
+      $metadata = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $kit ($base+$overlay[0])) | ConvertFrom-Json
+      $entry = $byPath[$base+$overlay[1]]
+      $field = $overlay[2]
+      if ($metadata.sha256 -ne $entry.SHA256 -or [int64]$metadata.bytes -ne [int64]$entry.Bytes -or
+          $null -eq $metadata.$field -or [int64]$metadata.$field -lt 0 -or
+          ($field -eq 'locations' -and [int64]$metadata.$field -eq 0)) {
+        throw "Offline overlay does not match its manifest: $($overlay[1])"
+      }
+    }
+  }
+  foreach ($relative in @('products/encyclopedia/wikipedia_zh_all_mini_2026-05.zim',
+      'products/encyclopedia/wikivoyage_zh_all_maxi_2026-06.zim',
+      'web/assets/overview/gray-earth.jpg','web/assets/overview/world-overview.pmtiles')) {
+    $file = "payload/TerraSys/$relative"
+    $minimum = switch ($relative) { 'web/assets/overview/gray-earth.jpg' { 1048576 } 'web/assets/overview/world-overview.pmtiles' { 127 } default { 1 } }
+    if ([int]$kitInfo.schemaVersion -ge 6 -and (-not $byPath.ContainsKey($file) -or [int64]$byPath[$file].Bytes -lt $minimum)) {
+      throw "Operational offline-kit content is missing or incomplete: $file"
+    }
   }
 }
 $hasEvidence = $byPath.ContainsKey('payload/TerraSys/shared-index-snapshot.json')
 if ($kitInfo.advancedCapabilities -and $kitInfo.nominatimIndexIncluded) {
   $corePath = 'payload/TerraSys/raw/osm/china/terrasys-core.manifest.json'
-  $core = Get-Content -Raw -LiteralPath (Join-Path $kit $corePath) | ConvertFrom-Json
+  $core = Get-Content -Encoding UTF8 -Raw -LiteralPath (Join-Path $kit $corePath) | ConvertFrom-Json
   $sourceDigest = [string]$core.product.sha256
   foreach ($name in @('raw/osm/china/terrasys-core-latest.osm.pbf', 'products/routing/valhalla/terrasys-core-latest.osm.pbf')) {
     if ($sourceDigest -notmatch '^[a-f0-9]{64}$' -or -not $byPath.ContainsKey("payload/TerraSys/$name") -or
+        [int64]$byPath["payload/TerraSys/$name"].Bytes -le 0 -or
         $byPath["payload/TerraSys/$name"].SHA256 -ne $sourceDigest) { throw "Shared index source mismatch: $name" }
   }
   if ([int]$kitInfo.schemaVersion -ge 6) {
@@ -173,7 +212,7 @@ if ($kitInfo.advancedCapabilities -and $kitInfo.nominatimIndexIncluded) {
     $preferences = 'payload/TerraSys/data/maintenance/map-pack-state.json'
     $disabled = @()
     if ($byPath.ContainsKey($preferences)) {
-      $disabled = @((Get-Content -Raw -LiteralPath (Join-Path $kit $preferences) | ConvertFrom-Json).disabledPackIds)
+      $disabled = @((Get-Content -Encoding UTF8 -Raw -LiteralPath (Join-Path $kit $preferences) | ConvertFrom-Json).disabledPackIds)
     }
     $enabledCount = 0
     foreach ($pack in $kitInfo.regionPacks) {
@@ -187,7 +226,7 @@ if ($kitInfo.advancedCapabilities -and $kitInfo.nominatimIndexIncluded) {
     if (-not $enabledCount) { throw 'Shared indexes require an enabled archived map.' }
   }
   if ($hasEvidence) {
-    $evidence = Get-Content -Raw -LiteralPath (Join-Path $kit 'payload/TerraSys/shared-index-snapshot.json') | ConvertFrom-Json
+    $evidence = Get-Content -Encoding UTF8 -Raw -LiteralPath (Join-Path $kit 'payload/TerraSys/shared-index-snapshot.json') | ConvertFrom-Json
     if ($evidence.schemaVersion -ne 1 -or $evidence.sourceSha256 -ne $sourceDigest -or
         $evidence.archiveSha256 -ne $byPath[[string]$kitInfo.nominatimIndexArchive].SHA256 -or
         $evidence.routingSha256 -ne $byPath['payload/TerraSys/products/routing/valhalla/valhalla_tiles.tar'].SHA256) {
@@ -204,29 +243,63 @@ if ($kitInfo.osmCartoIncluded) {
   if (-not (Test-Path -LiteralPath $cartoManifestPath -PathType Leaf)) {
     throw "OSM Carto offline-kit manifest is missing."
   }
-  $cartoManifest = Get-Content -Raw -LiteralPath $cartoManifestPath | ConvertFrom-Json
+  $cartoManifest = Get-Content -Encoding UTF8 -Raw -LiteralPath $cartoManifestPath | ConvertFrom-Json
   $cartoSource = "payload/TerraSys/$(([string]$cartoManifest.source.file).Replace('\', '/').TrimStart('/'))"
+  if ($cartoManifest.source.PSObject.Properties['sha256'] -and
+      (-not $byPath.ContainsKey($cartoSource) -or $cartoManifest.source.sha256 -ne $byPath[$cartoSource].SHA256)) {
+    throw 'Carto source does not match the active renderer manifest.'
+  }
   foreach ($relative in @(
     [string]$kitInfo.osmCartoArchive,
     "payload/TerraSys/products/osm-carto/osm-carto.manifest.json",
     $cartoSource
   )) {
-    if (-not $relative -or -not ($entries.Path -contains $relative)) {
+    if (-not $relative -or -not $byPath.ContainsKey($relative) -or [int64]$byPath[$relative].Bytes -le 0) {
       throw "OSM Carto offline-kit payload is incomplete: $relative"
     }
   }
 }
 
+if ($kitInfo.advancedCapabilities) {
+  $advancedReady = $projectComplete -and $hasEvidence -and $kitInfo.nominatimIndexIncluded -and $kitInfo.osmCartoIncluded
+  if ($advancedReady) {
+    # These exact paths are used by startup, Compose and the recovery drill.
+    $required = @('products/encyclopedia/wikipedia_zh_all_mini_2026-05.zim',
+      'products/encyclopedia/wikivoyage_zh_all_maxi_2026-06.zim',
+      'products/routing/valhalla/valhalla_tiles.tar','products/routing/valhalla/valhalla.json',
+      'products/routing/valhalla/admins.sqlite','products/routing/valhalla/timezones.sqlite',
+      'products/routing/valhalla/default_speeds.json','products/routing/valhalla/file_hashes.txt')
+    foreach ($file in @($required | ForEach-Object { "payload/TerraSys/$_" }) + @($kitInfo.nominatimIndexArchive, $kitInfo.osmCartoArchive)) {
+      if (-not $byPath.ContainsKey($file) -or [int64]$byPath[$file].Bytes -lt 1) { $advancedReady = $false }
+    }
+    $grids = @($entries | Where-Object { $_.Path -like 'payload/TerraSys/products/elevation/*.hgt' })
+    if (-not $grids.Count) { $advancedReady = $false }
+    foreach ($grid in $grids) {
+      if ($grid.Path -cnotmatch '^payload/TerraSys/products/elevation/(?:(?<lat>[NS]\d{2})/\k<lat>|[NS]\d{2})[EW]\d{3}\.hgt$' -or
+          [int64]$grid.Bytes -notin @(2884802,25934402)) { $advancedReady = $false }
+    }
+    $elevationManifest = 'payload/TerraSys/products/elevation/elevation.manifest.json'
+    if ($byPath.ContainsKey($elevationManifest)) {
+      $coverage = Get-Content -Encoding UTF8 -Raw -LiteralPath (Join-Path $kit $elevationManifest) | ConvertFrom-Json
+      $names = @($grids | ForEach-Object { [IO.Path]::GetFileName($_.Path) })
+      foreach ($gridName in $coverage.files) {
+        if ($gridName -notin $names) { $advancedReady = $false }
+      }
+    }
+  }
+  $rebuildReady = $rebuildReady -and $advancedReady
+}
 $capabilities = @('personal')
 if ($rebuildReady) { $capabilities += 'rebuild-ready' }
 if ($imagesComplete) { $capabilities += 'images' }
 if ($kitInfo.nominatimIndexIncluded) { $capabilities += 'nominatim' }
 if ($kitInfo.osmCartoIncluded) { $capabilities += 'carto' }
-if ($kitInfo.advancedCapabilities) { $capabilities += 'advanced' }
+if ($advancedReady) { $capabilities += 'advanced' }
 if ($hasEvidence) { $capabilities += 'index-evidence' }
 $verification = [ordered]@{
   capabilities = $capabilities
-  schemaVersion = 1
+  schemaVersion = 2
+  advancedReady = $advancedReady
   status = "verified"
   projectComplete = $projectComplete
   rebuildReady = $rebuildReady
@@ -247,6 +320,7 @@ if (-not $NoReceipt) {
   Capabilities = $capabilities
   ProjectComplete = $projectComplete
   RebuildReady = $rebuildReady
+  AdvancedReady = $advancedReady
   Kit = $kit
   Files = $entries.Count
   Bytes = $verifiedBytes

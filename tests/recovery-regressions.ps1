@@ -24,8 +24,8 @@ function docker {
       return
     }
     'inspect' {
-      if ($args[-1] -eq 'nom') { return 'new-volume' }
-      if ($args[-1] -eq 'route') { return $routingDirectory }
+      if ($args[-1] -eq 'nom') { return '[{"Mounts":[{"Destination":"/var/lib/postgresql/16/main","Name":"new-volume"}]}]' }
+      if ($args[-1] -eq 'route') { return (@{Mounts=@(@{Destination='/custom_files';Source=$routingDirectory})} | ConvertTo-Json -Depth 5) }
       if ($script:running) { return '{"Status":"running","Running":true,"Health":{"Status":"healthy"}}' }
       return '{"Status":"exited","Running":false,"ExitCode":0,"FinishedAt":"stable"}'
     }
@@ -147,6 +147,10 @@ try {
   $digest = (Get-FileHash (Join-Path $core 'terrasys-core-latest.osm.pbf')).Hash
   Write-JsonFile (Join-Path $core 'terrasys-core.manifest.json') @{product=@{sha256=$digest};inputs=@(@{id='demo';sha256='demo-hash'})}
   Remove-Item -LiteralPath $statePath -Force
+  New-Item -ItemType Directory -Force -Path (Join-Path $root 'products/weather') | Out-Null
+  Write-JsonFile (Join-Path $root 'products/weather/latest.geojson') @{
+    features=@(@{geometry=@{type='Point';coordinates=@(118.23,32.45)};properties=@{regionId='demo';name='Town'}})
+  }
   $register = { Register-TerraSysSharedIndexes $root $maintenanceRoot $routingDirectory nom route new-volume -Attempts 1 }
   $mode = 'broken-route'
   Expect-Rejection $register 'Route probe failed'

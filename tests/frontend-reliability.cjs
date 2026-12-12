@@ -700,17 +700,163 @@ test("terrain revision switches both map protocols once without reloading the ed
   assert.deepEqual(removed, ["old-dem", "old-lines"]);
 });
 
-test("local inventory completion cannot acknowledge an outstanding upstream check", async () => {
+function inventoryFixture(api) {
   const source = fs.readFileSync(path.join(__dirname, "../web/src/resources.js"), "utf8");
   const notices = [];
+  const renders = [];
+  const state = { selected: new Set(["A", "removed"]), packs: [{ id: "A", upstreamSourceSequence: "100" }] };
+  const context = vm.createContext({
+    state, api, setTimeout: (resolve) => resolve(), showNotice: (notice) => notices.push(notice),
+    render: () => renders.push([state.inventory.generatedAt, state.packs[0].upstreamSourceSequence])
+  });
+  vm.runInContext(source.slice(source.indexOf("function publishInventory"), source.indexOf("async function refresh(")), context);
+  return { context, notices, state, renders };
+}
+
+test("upstream completion waits for matching package rows and updates bulk selection", async () => {
+  const packList = deferred();
   const replies = [
     { generatedAt: "local", upstream: { checkedAt: "before" } },
     { generatedAt: "upstream", upstream: { checkedAt: "after" } }
   ];
-  const context = vm.createContext({ state: {}, setTimeout: (resolve) => resolve(), render: noop,
-    api: async () => replies.shift(), showNotice: (notice) => notices.push(notice) });
-  vm.runInContext(source.slice(source.indexOf("async function watchInventoryRefresh"), source.indexOf("async function refresh(")), context);
-  await context.watchInventoryRefresh("old", { previousCheck: "before" });
-  assert.equal(context.state.inventory.generatedAt, "upstream");
+  const calls = [];
+  const { context, notices, renders, state } = inventoryFixture((url) => {
+    calls.push(url);
+    return url === "/map-packs" ? packList.promise : replies.shift();
+  });
+  const watching = context.watchInventoryRefresh("old", { previousCheck: "before" });
+  await flush();
+  assert.deepEqual(calls, ["/resources?cached=true", "/resources?cached=true", "/map-packs"]);
+  assert.deepEqual(notices, []);
+  assert.deepEqual(renders, []);
+  packList.resolve({ packs: [{ id: "A", installed: true, upstreamSourceSequence: "101", updateAvailable: true }] });
+  await watching;
+  assert.deepEqual(renders, [["upstream", "101"]]);
+  assert.deepEqual([...state.selected], ["A"]);
+  assert.ok(state.packs[0].updateAvailable);
   assert.deepEqual(notices, ["上游版本检查完成"]);
+});
+
+test("an older package response cannot overwrite a newer inventory", async () => {
+  const stale = deferred();
+  let scans = 0;
+  const { context, renders, notices } = inventoryFixture((url) => {
+    if (url === "/map-packs") return scans === 1 ? stale.promise : { packs: [{ id: "A", upstreamSourceSequence: "102" }] };
+    return { generatedAt: ++scans, upstream: { checkedAt: String(scans) } };
+  });
+  const first = context.watchInventoryRefresh("old", { previousCheck: "0" });
+  await flush();
+  await context.watchInventoryRefresh("old", { previousCheck: "1" });
+  stale.resolve({ packs: [{ id: "A", upstreamSourceSequence: "101" }] });
+  await first;
+  assert.deepEqual(renders, [[2, "102"]]);
+  assert.deepEqual(notices, ["上游版本检查完成"]);
+});
+
+function collectionFixture() {
+  const { context, state, elements } = personalFixture();
+  const writes = [];
+  elements.collectionDialog.open = true;
+  elements.collectionName.focus = noop;
+  state.collections = ["A", "B"].map((id) => ({ id, name: "collection " + id, color: "#ffffff" }));
+  context.window = { confirm: () => true };
+  context.refreshAfterWrite = noop;
+  context.api = (url, options) => {
+    const request = { url, method: options.method, ...deferred() };
+    writes.push(request);
+    return request.promise;
+  };
+  loadFunctions(context, ["resetCollectionForm", "saveCollection", "handleCollectionManagerClick"]);
+  const save = () => context.saveCollection({ preventDefault: noop });
+  const click = (id, action) => context.handleCollectionManagerClick({
+    target: { closest: (q) => q === "[data-collection-id]" ? { dataset: { collectionId: id } } : q === "[data-collection-" + action + "]" }
+  });
+  return { context, elements, writes, click, save };
+}
+
+test("a collection save or deletion cannot reset another editor or change PUT to POST", async () => {
+  for (const action of ["save", "delete"]) {
+    const { elements, writes, click, save } = collectionFixture();
+    await click("A", "edit");
+    const first = action === "delete" ? click("A", "delete") : save();
+    await click("B", "edit");
+    elements.collectionNote.value = "Draft B";
+    writes[0].resolve({ id: "A" });
+    await first;
+    assert.equal(elements.collectionId.value, "B");
+    assert.equal(elements.collectionNote.value, "Draft B");
+    const next = save();
+    assert.equal(writes[1].method, "PUT");
+    assert.equal(writes[1].url, "/collections/B");
+    writes[1].resolve({ id: "B" });
+    await next;
+    assert.equal(elements.collectionId.value, "");
+  }
+});
+
+test("editing during create preserves the draft and the new collection ID", async () => {
+  const { context, elements, writes, save } = collectionFixture();
+  context.resetCollectionForm();
+  elements.collectionName.value = "new";
+  const first = save();
+  await save();
+  assert.equal(writes.length, 1);
+  elements.collectionNote.value = "added while saving";
+  writes[0].resolve({ id: "new-id" });
+  await first;
+  assert.equal(elements.collectionNote.value, "added while saving");
+  assert.equal(elements.collectionId.value, "new-id");
+  const next = save();
+  assert.equal(writes[1].url, "/collections/new-id");
+  writes[1].resolve({ id: "new-id" });
+  await next;
+});
+
+test("first upload and last deletion update photo markers and protect replacement details", async () => {
+  const { context, state, elements } = personalFixture();
+  const markers = [], grids = [], deleting = deferred();
+  let count = 0;
+  context.window = { confirm: () => true };
+  context.api = async (url, options) => {
+    if (options?.method === "POST") { count = 1; return { id: "photo" }; }
+    if (options?.method === "DELETE") { await deleting.promise; count = 0; return {}; }
+    if (url === "/places.geojson") return { features: [{ properties: { id: "A", media_count: count } }] };
+    return [];
+  };
+  context.loadPersonalMedia = (kind, id) => grids.push(id);
+  state.map.getSource = (id) => id === "personal-places" ? {
+    setData: (places) => markers.push(places.features[0].properties.media_count)
+  } : null;
+  loadFunctions(context, ["uploadPersonalPhoto", "handleDetailMediaClick", "refreshAfterMediaWrite"]);
+  state.selectedMapFeature = { kind: "personal", feature: { properties: { id: "A" } } };
+  state.activePhotoTarget = { kind: "personal", id: "A" };
+  elements.photoInput.files = [{}];
+  await context.uploadPersonalPhoto();
+  assert.deepEqual(markers, [1]);
+  const removal = context.handleDetailMediaClick({ target: { closest: () => ({ dataset: { mediaDelete: "photo" } }) } });
+  state.selectedMapFeature = { kind: "personal", feature: { properties: { id: "B" } } };
+  deleting.resolve();
+  await removal;
+  assert.deepEqual(markers, [1, 0]);
+  assert.deepEqual(grids, ["A"]);
+});
+
+test("late personal record deletion preserves the user's new selection", async () => {
+  const { context, state } = personalFixture();
+  const first = deferred();
+  const closed = [], saved = [];
+  context.window = { confirm: () => true };
+  context.api = () => first.promise;
+  context.closeMapFeatureDetail = () => closed.push(state.selectedMapFeature.kind);
+  context.refreshAfterWrite = (message) => saved.push(message);
+  loadFunctions(context, ["deleteSelectedPersonalRecord"]);
+  state.selectedMapFeature = { kind: "personal", feature: { properties: { id: "A" } } };
+  const removal = context.deleteSelectedPersonalRecord();
+  state.selectedMapFeature = { kind: "track", feature: { properties: { id: "B" } } };
+  first.resolve();
+  await removal;
+  assert.deepEqual(closed, []);
+  assert.deepEqual(saved, ["点位已删除"]);
+  await context.deleteSelectedPersonalRecord();
+  assert.deepEqual(closed, ["track"]);
 });

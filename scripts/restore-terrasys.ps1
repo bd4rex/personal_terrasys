@@ -1,7 +1,8 @@
 [CmdletBinding(DefaultParameterSetName = 'Restore')]
 param(
   [Parameter(Mandatory = $true, ParameterSetName = 'Restore')][string]$BackupDirectory,
-  [Parameter(Mandatory = $true, ParameterSetName = 'Recover')][switch]$RecoverInterrupted
+  [Parameter(Mandatory = $true, ParameterSetName = 'Recover')][switch]$RecoverInterrupted,
+  [IO.FileStream]$RecoveryLease
 )
 
 $ErrorActionPreference = "Stop"
@@ -17,6 +18,13 @@ $workerStopRequest = Join-Path $maintenanceRoot 'stop.request'
 $workerStatePath = Join-Path $maintenanceRoot 'worker.json'
 $workerResume = $false
 New-Item -ItemType Directory -Force -Path $recoveryRoot | Out-Null
+$serviceLock = $null
+if ($RecoveryLease) { Assert-TerraSysRecoveryLease $root $RecoveryLease }
+else { $serviceLock = Enter-TerraSysServiceStart $root -ForRestore }
+try {
+if (-not $RecoveryLease -and (Test-Path -LiteralPath (Join-Path $recoveryRoot 'offline.json'))) {
+  throw 'Resume the outer offline recovery using restore-offline-kit.ps1 -Resume.'
+}
 $restoreLock = [IO.File]::Open((Join-Path $recoveryRoot 'operation.lock'), [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
 
 function Assert-NativeSuccess([string]$Operation) {
@@ -97,8 +105,10 @@ if ($RecoverInterrupted) {
       $state | Add-Member -NotePropertyName workerWasRunning -NotePropertyValue $true -Force
       Write-TerraSysMapJournal -Path $recoveryState -Journal $state
     }
-    docker compose up -d postgis | Out-Host
-    Assert-NativeSuccess 'Starting PostgreSQL for interrupted-restore recovery'
+    if (-not $RecoveryLease) {
+      docker compose up -d postgis | Out-Host
+      Assert-NativeSuccess 'Starting PostgreSQL for interrupted-restore recovery'
+    }
     $databaseReady = $false
     for ($attempt = 0; $attempt -lt 30; $attempt++) {
       docker exec terrasys-postgis pg_isready -h 127.0.0.1 -U gis -d terrasys *> $null
@@ -111,8 +121,8 @@ if ($RecoverInterrupted) {
     Restore-OriginalPersonalData -State $state -Work $work
     Remove-Item -LiteralPath $recoveryState -Force
     $restart = @($state.runningServices | Where-Object { $_ -in @('api', 'martin') })
-    if ($restart.Count) { docker compose up -d --force-recreate @restart | Out-Host; Assert-NativeSuccess 'Restarting recovered services' }
-    if ($state.workerWasRunning) { Resume-RestoreWorker }
+    if (-not $RecoveryLease -and $restart.Count) { docker compose up -d --force-recreate @restart | Out-Host; Assert-NativeSuccess 'Restarting recovered services' }
+    if (-not $RecoveryLease -and $state.workerWasRunning) { Resume-RestoreWorker }
   }
   finally { Pop-Location }
   Write-Host "Interrupted restore rolled back. Safety checkpoint retained at $work"
@@ -222,8 +232,10 @@ try {
   & (Join-Path $PSScriptRoot "migrate-terrasys.ps1")
   $null = Assert-TerraSysRestoredMedia -Container terrasys-postgis -MediaRoot $mediaRoot
   Remove-Item -LiteralPath $recoveryState -Force
-  docker compose up -d --force-recreate api martin web | Out-Host
-  Assert-NativeSuccess "Restarting API, Martin, and web"
+  if (-not $RecoveryLease) {
+    docker compose up -d --force-recreate api martin web | Out-Host
+    Assert-NativeSuccess "Restarting API, Martin, and web"
+  }
 }
 catch {
   $restoreError = $_
@@ -241,14 +253,14 @@ catch {
 }
 finally {
   try {
-    if ($servicesStopped -and $safeToRestart -and -not (Test-Path -LiteralPath $recoveryState) -and @($runningServices).Count) {
+    if (-not $RecoveryLease -and $servicesStopped -and $safeToRestart -and -not (Test-Path -LiteralPath $recoveryState) -and @($runningServices).Count) {
       docker compose up -d @runningServices | Out-Host
       Assert-NativeSuccess 'Restoring the previous service availability'
     }
     foreach ($temporaryDump in @($safetyContainerPath, $restoreContainerPath)) {
       if ($temporaryDump) { docker exec terrasys-postgis rm -f $temporaryDump 2>$null }
     }
-    if ($workerResume -and $safeToRestart -and -not (Test-Path -LiteralPath $recoveryState)) { Resume-RestoreWorker }
+    if (-not $RecoveryLease -and $workerResume -and $safeToRestart -and -not (Test-Path -LiteralPath $recoveryState)) { Resume-RestoreWorker }
   }
   finally { Pop-Location }
 }
@@ -257,3 +269,5 @@ Write-Host "Restore completed from $target"
 Write-Host "Previous personal data retained at $work"
 }
 finally { $restoreLock.Dispose() }
+}
+finally { if ($serviceLock) { $serviceLock.Dispose() } }

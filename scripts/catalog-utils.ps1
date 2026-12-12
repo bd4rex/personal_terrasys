@@ -1,4 +1,4 @@
-function Resolve-TerraSysCatalogTemplate {
+﻿function Resolve-TerraSysCatalogTemplate {
   param([string]$Template, [string]$Id)
   return $Template.Replace("{id}", $Id)
 }
@@ -11,7 +11,7 @@ function Merge-TerraSysWorldSourceOverrides {
 
   $overridePath = Join-Path $Root "web\config\world-region-source-overrides.json"
   if (-not (Test-Path -LiteralPath $overridePath -PathType Leaf)) { return $WorldCatalog }
-  $overrides = Get-Content -Raw -LiteralPath $overridePath | ConvertFrom-Json
+  $overrides = Get-Content -Encoding UTF8 -Raw -LiteralPath $overridePath | ConvertFrom-Json
   if ([int]$overrides.schemaVersion -ne 1 -or -not $overrides.datasets) {
     throw "World source override catalog is invalid."
   }
@@ -38,9 +38,9 @@ function Get-TerraSysExpandedCatalog {
   $mapCatalogPath = Join-Path $Root "web\config\map-catalog.json"
   $regionCatalogPath = Join-Path $Root "web\config\region-catalog.json"
   $worldCatalogPath = Join-Path $Root "web\config\world-region-catalog.json"
-  $mapCatalog = Get-Content -Raw -LiteralPath $mapCatalogPath | ConvertFrom-Json
-  $regionCatalog = Get-Content -Raw -LiteralPath $regionCatalogPath | ConvertFrom-Json
-  $worldCatalog = Get-Content -Raw -LiteralPath $worldCatalogPath | ConvertFrom-Json
+  $mapCatalog = Get-Content -Encoding UTF8 -Raw -LiteralPath $mapCatalogPath | ConvertFrom-Json
+  $regionCatalog = Get-Content -Encoding UTF8 -Raw -LiteralPath $regionCatalogPath | ConvertFrom-Json
+  $worldCatalog = Get-Content -Encoding UTF8 -Raw -LiteralPath $worldCatalogPath | ConvertFrom-Json
   $worldCatalog = Merge-TerraSysWorldSourceOverrides -WorldCatalog $worldCatalog -Root $Root
   $profiles = @{}
   foreach ($property in $regionCatalog.sourceProfiles.PSObject.Properties) {

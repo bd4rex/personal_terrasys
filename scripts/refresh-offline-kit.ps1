@@ -31,7 +31,7 @@ if (-not (Test-Path -LiteralPath (Join-Path $kit "kit-info.json") -PathType Leaf
 
 $utf8 = New-Object Text.UTF8Encoding($false)
 $infoPath = Join-Path $kit "kit-info.json"
-$info = Get-Content -Raw -LiteralPath $infoPath | ConvertFrom-Json
+$info = Get-Content -Encoding UTF8 -Raw -LiteralPath $infoPath | ConvertFrom-Json
 $contract = Get-TerraSysOfflineKitContract -Root $root
 $images = @(Get-TerraSysOfflineKitImages -Root $root)
 if ($SkipDockerImages -and $info.PSObject.Properties['includesDockerImages'] -and $info.includesDockerImages) {
@@ -44,7 +44,7 @@ if ($SkipDockerImages -and $info.PSObject.Properties['includesDockerImages'] -an
 
 $verifier = Join-Path $PSScriptRoot "verify-offline-kit.ps1"
 & $verifier -KitDirectory $original -NoReceipt | Out-Null
-$oldEntries = @(Get-Content -Raw -LiteralPath (Join-Path $original 'manifest.json') | ConvertFrom-Json)
+$oldEntries = Get-Content -Encoding UTF8 -Raw -LiteralPath (Join-Path $original 'manifest.json') | ConvertFrom-Json
 $covered = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
 foreach ($entry in $oldEntries) { [void]$covered.Add(([string]$entry.Path).Replace('\','/')) }
 foreach ($file in Get-ChildItem -LiteralPath $original -Recurse -File -Force) {

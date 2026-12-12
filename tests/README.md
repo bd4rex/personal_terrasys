@@ -4,11 +4,15 @@
 
 This suite turns regressions found during the project's iterative development into a single reusable workflow. The machine-readable catalog is [`test-cases.json`](test-cases.json), and [`run-suite.ps1`](run-suite.ps1) is the automation entry point.
 
+## Reliability checks
+
+The static profile includes `index-reliability.ps1`, `map-boundaries.ps1`, `restore-boundaries.ps1` and `drill-validation.ps1`. They run the actual maintenance and recovery scripts against temporary files, simulated containers and controlled failures. The recovery profile additionally needs real archives and an isolated Docker engine. Windows CI exercises the recovery scripts under Windows PowerShell 5.1 as well as PowerShell 7.
+
 ## Execution profiles
 
 | Profile | When to use it | Coverage | Typical cost and dependencies |
 | --- | --- | --- | --- |
-| `static` | Every commit and GitHub PR | Repository contracts plus MCP, API transactions, frontend requests, cache, offline-kit and recovery failure regressions | Typically under a minute; Python test dependencies, Node.js and PowerShell 7; no running services |
+| `static` | Every commit and GitHub PR | Repository contracts plus MCP, API transactions, frontend requests, cache, offline-kit and recovery failure regressions | Typically 1–3 minutes with Python test dependencies, Node.js and PowerShell 7. No running services required |
 | `browser` | UI, map, or resource-console changes | `static`, health, main UI, resource console, world map, and performance regressions | Requires Docker and the running eight-service stack |
 | `full` | API, resource lifecycle, data-model changes, or pre-release | `browser` plus the complete API and personal-data lifecycle | Creates temporary personal records and media; the script cleans them in `finally` |
 | `recovery` | Backup, recovery, image, or migration changes | `full` plus an isolated offline-kit recovery drill | Highest cost; requires a complete generated offline kit |

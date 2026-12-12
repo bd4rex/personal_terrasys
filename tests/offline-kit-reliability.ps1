@@ -43,7 +43,7 @@ try {
     Write-FixtureFile (Join-Path $fixtureRoot $relative)
   }
   Copy-Item -LiteralPath (Join-Path $repositoryRoot "config/offline-kit.json") -Destination (Join-Path $fixtureRoot "config/offline-kit.json") -Force
-  foreach ($name in @("offline-kit-support.ps1", "refresh-offline-kit.ps1", "verify-offline-kit.ps1", "restore-offline-kit.ps1", "prune-offline-kits.ps1")) {
+  foreach ($name in @("offline-kit-support.ps1", "refresh-offline-kit.ps1", "verify-offline-kit.ps1", "restore-offline-kit.ps1", "prune-offline-kits.ps1", "start-terrasys.ps1", "restore-terrasys.ps1")) {
     Copy-Item -LiteralPath (Join-Path $repositoryRoot "scripts/$name") -Destination (Join-Path $fixtureRoot "scripts/$name") -Force
   }
   Write-FixtureFile (Join-Path $fixtureRoot "docs/OFFLINE_RECOVERY.md")

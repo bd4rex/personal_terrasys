@@ -104,6 +104,7 @@ const state = {
   searchIntent: 0,
   placeSession: null,
   trackSession: null,
+  collectionSession: null,
   mediaRequestId: 0,
   importAttempt: null,
   resultMode: null,
@@ -1852,8 +1853,36 @@ async function deleteSelectedPersonalRecord() {
   try {
     const path = selected.kind === "track" ? "tracks" : "places";
     await api(`/${path}/${encodeURIComponent(props.id)}`, { method: "DELETE" });
-    closeMapFeatureDetail();
+    if (state.selectedMapFeature === selected) closeMapFeatureDetail();
     await refreshAfterWrite(`${type}已删除`);
+  } catch (error) {
+    showToast(error.message, true);
+  }
+}
+
+async function refreshAfterMediaWrite(kind, id, message) {
+  const selected = state.selectedMapFeature;
+  const current = selected?.kind === kind && selected.feature.properties.id === id;
+  // Photo markers depend on media_count in the personal GeoJSON source.
+  // Refresh that source even if the user has switched to a different detail.
+  await Promise.all([
+    refreshAfterWrite(message),
+    current && loadPersonalMedia(kind, id)
+  ]);
+}
+
+async function uploadPersonalPhoto() {
+  const file = elements.photoInput.files[0];
+  const target = state.activePhotoTarget;
+  elements.photoInput.value = "";
+  state.activePhotoTarget = null;
+  if (!file || !target) return;
+  const form = new FormData();
+  form.append("file", file);
+  try {
+    const parameter = target.kind === "track" ? "track_id" : "place_id";
+    await api(`/media?${parameter}=${encodeURIComponent(target.id)}`, { method: "POST", body: form });
+    await refreshAfterMediaWrite(target.kind, target.id, "照片已保存到本地资料库");
   } catch (error) {
     showToast(error.message, true);
   }
@@ -1866,9 +1895,7 @@ async function handleDetailMediaClick(event) {
   const selected = state.selectedMapFeature;
   try {
     await api(`/media/${encodeURIComponent(button.dataset.mediaDelete)}`, { method: "DELETE" });
-    if (state.selectedMapFeature === selected) await loadPersonalMedia(selected.kind, selected.feature.properties.id);
-    await checkServices();
-    showToast("照片已删除");
+    await refreshAfterMediaWrite(selected.kind, selected.feature.properties.id, "照片已删除");
   } catch (error) {
     showToast(error.message, true);
   }
@@ -1946,11 +1973,12 @@ function renderPlaceCollectionChoices(selectedIds = []) {
     : "<span>尚未建立集合</span>";
 }
 
-function resetCollectionForm() {
-  elements.collectionId.value = "";
-  elements.collectionName.value = "";
-  elements.collectionColor.value = "#267352";
-  elements.collectionNote.value = "";
+function resetCollectionForm(collection = null) {
+  state.collectionSession = { saving: false };
+  elements.collectionId.value = collection?.id || "";
+  elements.collectionName.value = collection?.name || "";
+  elements.collectionColor.value = collection?.color || "#267352";
+  elements.collectionNote.value = collection?.note || "";
   elements.collectionName.focus();
 }
 
@@ -4540,6 +4568,8 @@ async function savePlace(event) {
 
 async function saveCollection(event) {
   event.preventDefault();
+  const session = state.collectionSession;
+  if (!session || session.saving) return;
   const id = elements.collectionId.value;
   const payload = {
     name: elements.collectionName.value.trim(),
@@ -4547,14 +4577,22 @@ async function saveCollection(event) {
     note: elements.collectionNote.value.trim()
   };
   try {
-    await api(id ? `/collections/${encodeURIComponent(id)}` : "/collections", {
+    session.saving = true;
+    const saved = await api(id ? `/collections/${encodeURIComponent(id)}` : "/collections", {
       method: id ? "PUT" : "POST",
       body: JSON.stringify(payload)
     });
-    resetCollectionForm();
+    if (state.collectionSession === session && elements.collectionDialog.open) {
+      const unchanged = elements.collectionName.value.trim() === payload.name
+        && elements.collectionColor.value === payload.color && elements.collectionNote.value.trim() === payload.note;
+      if (unchanged) resetCollectionForm();
+      else if (!id) elements.collectionId.value = saved.id;
+    }
     await refreshAfterWrite(id ? "集合已更新" : "集合已创建");
   } catch (error) {
     showToast(error.message, true);
+  } finally {
+    session.saving = false;
   }
 }
 
@@ -4564,18 +4602,16 @@ async function handleCollectionManagerClick(event) {
   const collection = state.collections.find((item) => item.id === row.dataset.collectionId);
   if (!collection) return;
   if (event.target.closest("[data-collection-edit]")) {
-    elements.collectionId.value = collection.id;
-    elements.collectionName.value = collection.name;
-    elements.collectionColor.value = collection.color;
-    elements.collectionNote.value = collection.note || "";
-    elements.collectionName.focus();
+    resetCollectionForm(collection);
     return;
   }
   if (event.target.closest("[data-collection-delete]")) {
     if (!window.confirm(`删除集合“${collection.name}”？点位本身不会删除。`)) return;
+    const session = state.collectionSession;
     try {
       await api(`/collections/${encodeURIComponent(collection.id)}`, { method: "DELETE" });
-      resetCollectionForm();
+      if (state.collectionSession === session && elements.collectionDialog.open
+          && elements.collectionId.value === collection.id) resetCollectionForm();
       await refreshAfterWrite("集合已删除");
     } catch (error) {
       showToast(error.message, true);
@@ -5097,7 +5133,7 @@ function wireUi() {
     button.addEventListener("click", () => elements.collectionDialog.close());
   });
   document.querySelectorAll("[data-collection-new]").forEach((button) => {
-    button.addEventListener("click", resetCollectionForm);
+    button.addEventListener("click", () => resetCollectionForm());
   });
   elements.detailCloseButton.addEventListener("click", closeMapFeatureDetail);
   elements.detailNearbyButton.addEventListener("click", showNearbyResults);
@@ -5128,27 +5164,7 @@ function wireUi() {
   elements.gpxInput.addEventListener("change", importGpx);
   elements.retryRefresh.addEventListener("click", retryPersonalRefresh);
 
-  elements.photoInput.addEventListener("change", async () => {
-    const file = elements.photoInput.files[0];
-    if (!file || !state.activePhotoTarget) return;
-    const target = state.activePhotoTarget;
-    const form = new FormData();
-    form.append("file", file);
-    try {
-      const parameter = target.kind === "track" ? "track_id" : "place_id";
-      await api(`/media?${parameter}=${encodeURIComponent(target.id)}`, { method: "POST", body: form });
-      await checkServices();
-      if (state.selectedMapFeature?.kind === target.kind && state.selectedMapFeature.feature.properties.id === target.id) {
-        await loadPersonalMedia(target.kind, target.id);
-      }
-      showToast("照片已保存到本地资料库");
-    } catch (error) {
-      showToast(error.message, true);
-    } finally {
-      elements.photoInput.value = "";
-      state.activePhotoTarget = null;
-    }
-  });
+  elements.photoInput.addEventListener("change", uploadPersonalPhoto);
 
   document.querySelectorAll("[data-layer-toggle]").forEach((input) => {
     input.addEventListener("change", () => {

@@ -23,7 +23,19 @@ Write-KitFixture 'backups/fake/manifest.json' (@{Path='terrasys.dump';Bytes=2048
 foreach($file in @('raw/osm/china/china-latest.osm.pbf','raw/osm/china/china.state.txt','raw/osm/polygons/test.poly','raw/planetiler-sources/manifest.json','raw/natural-earth/data','raw/osm/carto/base.pbf','products/nautical/seamarks.geojson','products/nautical/nautical.manifest.json','products/weather/latest.geojson','products/weather/weather.manifest.json','products/encyclopedia/encyclopedia.manifest.json','products/encyclopedia/travel-guide.manifest.json','products/encyclopedia/wikipedia_zh_all_mini_2026-05.zim','products/encyclopedia/wikivoyage_zh_all_maxi_2026-06.zim','raw/osm/china/terrasys-core-latest.osm.pbf','web/assets/overview/overview.manifest.json','products/elevation/N31/N31E120.hgt')) {
  Write-KitFixture $file
 }
-Write-KitFixture 'products/osm-carto/osm-carto.manifest.json' '{"source":{"file":"raw/osm/carto/base.pbf"}}'
+foreach ($item in @(@('web/assets/overview/gray-earth.jpg',1048577),@('web/assets/overview/world-overview.pmtiles',128),@('products/elevation/N31/N31E120.hgt',2884802))) {
+  [IO.File]::WriteAllBytes((Join-Path $fixture $item[0]), [byte[]]::new($item[1]))
+}
+$cartoHash = (Get-FileHash -LiteralPath (Join-Path $fixture 'raw/osm/carto/base.pbf')).Hash
+Write-KitFixture 'products/osm-carto/osm-carto.manifest.json' (@{source=@{file='raw/osm/carto/base.pbf';sha256=$cartoHash}} | ConvertTo-Json -Depth 5)
+Write-KitFixture 'products/weather/latest.geojson' '{"type":"FeatureCollection","features":[{"geometry":{"type":"Point","coordinates":[118.2,32.3]},"properties":{"regionId":"demo","name":"Town"}}]}'
+Write-KitFixture 'products/nautical/seamarks.geojson' '{"type":"FeatureCollection","features":[]}'
+foreach ($overlay in @(@('weather/weather.manifest.json','weather/latest.geojson','locations',1),@('nautical/nautical.manifest.json','nautical/seamarks.geojson','features',0))) {
+  $path = Join-Path $fixture ('products/'+$overlay[1])
+  $metadata = @{bytes=(Get-Item -LiteralPath $path).Length;sha256=(Get-FileHash -LiteralPath $path).Hash}
+  $metadata[$overlay[2]]=$overlay[3]
+  Write-KitFixture ('products/'+$overlay[0]) ($metadata | ConvertTo-Json)
+}
 $coreHash=(Get-FileHash -LiteralPath (Join-Path $fixture 'raw/osm/china/terrasys-core-latest.osm.pbf')).Hash
 Write-KitFixture 'raw/osm/demo.pbf' 'source'
 Write-KitFixture 'products/tiles/pmtiles/demo.pmtiles' 'PMTiles-base'
@@ -48,7 +60,11 @@ function docker {
   $global:LASTEXITCODE=0
   $invocations.Add(($args[0..1] -join ' '))
   switch ($args[0]) {
-    'exec' {return}
+    'exec' {
+      if ($args[-1] -match '/route\?') {return '{"trip":{"legs":[{}]}}'}
+      if ($args[-1] -match '/reverse\?') {return '{"display_name":"Town"}'}
+      return
+    }
     'stop' {if ($failStop){$global:LASTEXITCODE=1} else { $script:stopped=$true }; return}
     'start' {$script:stopped=$false;return}
     'inspect' {
@@ -94,6 +110,8 @@ if (-not $oldResult.RebuildReady -or -not (Test-Path -LiteralPath (Join-Path $de
     (Test-Path -LiteralPath (Join-Path $destination 'data/maintenance/shared-index-state.json'))) { throw 'Target validation was skipped or source pointers leaked.' }
 $evidence=Join-Path $old 'payload/TerraSys/shared-index-snapshot.json'
 $originalHash=(Get-FileHash -LiteralPath $evidence).Hash
+$probe = (Get-Content -Raw -LiteralPath $evidence | ConvertFrom-Json).probes[0]
+if ($probe.id -ne 'demo' -or $probe.lon -ne 118.2 -or $probe.sha256 -ne $mapHash) { throw 'Regional probes were not archived.' }
 Write-KitFixture 'data/maintenance/map-pack-state.json' '{"disabledPackIds":["demo"]}'
 & (Join-Path $fixture 'scripts/refresh-offline-kit.ps1') -KitDirectory $old -SkipDockerImages | Out-Null
 if ((Get-FileHash -LiteralPath $evidence).Hash -ne $originalHash -or
@@ -115,6 +133,28 @@ try { & $create | Out-Null } catch { $failed=$_.Exception.Message -match 'Could 
 if (-not $failed -or ($invocations -match '^run ') -or (Test-Path -LiteralPath (Join-Path $kitRoot "$fixtureStamp/verification.json"))) {
   throw 'Failed stop permitted archive or verification.'
 }
+$failStop=$false
+$fixtureStamp='20261212-000003a'
+$zim=Join-Path $fixture 'products/encyclopedia/wikipedia_zh_all_mini_2026-05.zim'
+Rename-Item -LiteralPath $zim -NewName 'wikipedia_zh_all_mini_2026-10.zim'
+$failed=$false
+try { & $create | Out-Null } catch { $failed=$_.Exception.Message -match 'missing or incomplete' }
+if (-not $failed -or -not (Test-Path -LiteralPath $old)) { throw 'Missing required ZIM displaced a complete snapshot.' }
+Rename-Item -LiteralPath (Join-Path $fixture 'products/encyclopedia/wikipedia_zh_all_mini_2026-10.zim') -NewName ([IO.Path]::GetFileName($zim))
+$fixtureStamp='20261212-000003b'
+$grid=Join-Path $fixture 'products/elevation/N31/N31E120.hgt'
+[IO.File]::WriteAllBytes($grid,[byte[]]::new(0))
+& $create | Out-Null
+if ((& $verify -KitDirectory (Join-Path $kitRoot $fixtureStamp)).RebuildReady -or -not (Test-Path -LiteralPath $old)) {
+  throw 'Unusable elevation replaced the last usable advanced snapshot.'
+}
+[IO.File]::WriteAllBytes($grid,[byte[]]::new(2884802))
+$fixtureStamp='20261212-000003c'
+Write-KitFixture 'raw/osm/carto/base.pbf' 'candidate'
+$failed=$false
+try { & $create | Out-Null } catch { $failed=$_.Exception.Message -match 'Carto source does not match' }
+if (-not $failed -or -not (Test-Path -LiteralPath $old)) { throw 'Mismatched Carto snapshot displaced valid kit.' }
+Write-KitFixture 'raw/osm/carto/base.pbf'
 $fixtureStamp='20261212-000004'
 $failStop=$false
 & $create | Out-Null

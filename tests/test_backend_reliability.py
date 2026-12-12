@@ -236,6 +236,85 @@ class RecoveryRegressionTests(IsolatedApiModule):
         finally:
             client.close()
 
+    def test_noop_sync_reuses_tiles_and_retention_preserves_unrelated_files(self):
+        api = self.api
+        base = Path(self.directory.name) / "revision-cache"
+        grids, cache = base / "hgt", base / "tiles"
+        grids.mkdir(parents=True)
+        (cache / "unrelated").mkdir(parents=True)
+        grid = grids / "N31E120.hgt"
+        grid.write_bytes(b"\x00\x7b" * (1201 * 1201))
+        with patch.object(api, "ELEVATION_ROOT", grids), patch.object(api, "TERRAIN_CACHE_ROOT", cache), self._client() as client:
+            for n in range(5):
+                api.write_json_file(grids / "elevation.manifest.json", {"generatedAt": str(n)})
+                self.assertEqual(client.get("/terrain/12/3418/1668.png").status_code, 200)
+            self.assertEqual(len(list(cache.rglob("*.png"))), 1)
+            for n in range(4):
+                os.utime(grid, (100 + n, 100 + n))
+                api.write_json_file(grids / "elevation.manifest.json", {"generatedAt": "next" + str(n)})
+                self.assertEqual(client.get("/terrain/12/3418/1668.png").status_code, 200)
+            self.assertLessEqual(len(list(cache.rglob("*.png"))), 2)
+            self.assertTrue((cache / "unrelated").exists())
+
+    def test_backup_disk_failure_does_not_break_map_revision(self):
+        api = self.api
+        root = Path(self.directory.name) / "removable"
+        archive = root / "snapshot" / "docker" / "terrasys-images.tar"
+        archive.parent.mkdir(parents=True)
+        with patch.object(api, "OFFLINE_KIT_ROOT", root):
+            empty = api.resource_inventory_revision()
+            archive.write_bytes(b"images")
+            complete = api.resource_inventory_revision()
+            self.assertNotEqual(empty, complete)
+            disk = MagicMock()
+            disk.iterdir.side_effect = PermissionError("disk unavailable")
+            with patch.object(api, "OFFLINE_KIT_ROOT", disk):
+                self.assertNotEqual(api.resource_inventory_revision(), complete)
+            self.assertEqual(api.resource_inventory_revision(), complete)
+
+    def test_old_receipt_does_not_count_as_a_verified_kit(self):
+        api = self.api
+        kit = Path(self.directory.name) / "receipts"
+        api.write_json_file(kit / "manifest.json", {})
+        receipt = dict(schemaVersion=1, status="verified", rebuildReady=True, manifestSha256=api.sha256_file(kit / "manifest.json"))
+        api.write_json_file(kit / "verification.json", receipt)
+        self.assertFalse(api.offline_kit_is_verified(kit))
+        api.write_json_file(kit / "verification.json", dict(receipt, schemaVersion=2, capabilities=["personal", "rebuild-ready"]))
+        self.assertTrue(api.offline_kit_is_verified(kit))
+
+    def test_active_index_inventory_ignores_unpublished_source(self):
+        api = self.api
+        root = Path(self.directory.name) / "inventory"
+        catalog = {"datasets": [{"id": "demo", "name": "Demo", "kind": "province", "url": "/tiles/demo.pmtiles",
+                                 "manifestUrl": "/tiles/demo.manifest.json", "bounds": [1, 1, 2, 2], "members": []}]}
+        with (
+            patch.multiple(api, **{key: root / key for key, value in vars(api).items()
+                                   if key.endswith(("_ROOT", "_PATH")) and isinstance(value, Path)}),
+            patch.object(api, "map_catalog", return_value=catalog),
+            patch.object(api, "upstream_available", return_value=True),
+            patch.object(api, "pool", MagicMock()) as pool,
+        ):
+            pool.connection.return_value.__enter__.return_value.execute.return_value.fetchone.return_value = {
+                "bytes": 1, "places": 0, "tracks": 0, "media": 0}
+            api.MEDIA_ROOT.mkdir(parents=True)
+            api.write_json_file(api.MAP_PACK_ROOT / "demo.manifest.json", {
+                "product": {"bytes": 12}, "details": {"bytes": 14, "file": "demo.details.pmtiles"}, "source": {"sha256": "b"}})
+            (api.MAP_PACK_ROOT / "demo.pmtiles").write_bytes(b"PMTiles-base")
+            (api.MAP_PACK_ROOT / "demo.details.pmtiles").write_bytes(b"PMTiles-detail")
+            api.write_json_file(api.CAPABILITY_MANIFEST_PATH, {"product": {"sha256": "b"}, "inputs": [{"id": "demo", "sha256": "b"}]})
+            def publish(version):
+                api.write_json_file(api.SHARED_INDEX_STATE_PATH, {
+                    "strategy": "blue-green", "status": "active", "active": {"nominatimVolume": "nom"},
+                    "lastBuildMapAvailable": True, "sourceSha256": version, "inputs": [{"id": "demo", "sha256": version}]})
+            publish("a")
+            inv = api.build_resource_inventory(False)
+            self.assertEqual(inv["capabilityPackIds"], [])
+            self.assertTrue(next(row for row in inv["updateChecks"] if row["id"] == "shared-capabilities")["updateAvailable"])
+            publish("new-version")
+            self.assertNotEqual(inv["resourceRevision"], api.resource_inventory_revision())
+            publish("b")
+            self.assertEqual(api.build_resource_inventory(False)["capabilityPackIds"], ["demo"])
+
     def test_profile_preserves_full_distance_on_a_zigzag(self):
         points = [[118 + (i % 2) * .0001, 32 + (i // 2) * .0001] for i in range(201)]
         total = sum(self.api.haversine_meters(a, b) for a, b in zip(points, points[1:]))
@@ -267,6 +346,36 @@ class RecoveryRegressionTests(IsolatedApiModule):
             self.assertEqual(len({job["id"] for job in jobs}), 1)
             self.assertEqual(len(api.maintenance_jobs()), 1)
             self.assertEqual(jobs[0]["targetManifestSha256"], api.sha256_file(target))
+
+    def test_retry_keeps_committed_rollback_identity_and_rejects_expired_targets(self):
+        api = self.api
+        root = Path(self.directory.name) / "retry"
+        root.mkdir()
+        active, previous = root / "demo.manifest.json", root / "demo.previous.manifest.json"
+        active.write_text("A")
+        previous.write_text("B")
+        job = {"id": "first", "resourceId": "demo", "action": "rollback", "status": "failed",
+               "targetManifestSha256": api.sha256_file(active)}
+        with (
+            patch.object(api, "MAINTENANCE_ROOT", root), patch.object(api, "MAP_PACK_ROOT", root),
+            patch.object(api, "map_catalog", return_value={}),
+            patch.object(api, "map_pack_state_for_id", return_value={"installed": True, "rollbackReady": False}) as lookup,
+            patch.object(api, "maintenance_worker_state", return_value={"online": True, "schemaVersion": 4}),
+            self._client() as client,
+        ):
+            api.write_json_file(root / "jobs/first.json", job)
+            response = client.post("/maintenance/jobs/first/retry")
+            self.assertEqual(response.status_code, 202)
+            retry = response.json()
+            self.assertEqual(retry["targetManifestSha256"], job["targetManifestSha256"])
+            self.assertEqual(retry["followUpOriginId"], job["id"])
+            api.write_json_file(root / "jobs" / (retry["id"] + ".json"), dict(retry, status="failed"))
+            lookup.return_value["rollbackReady"] = True
+            active.write_text("C")
+            self.assertEqual(client.post("/maintenance/jobs/first/retry").status_code, 409)
+            job.pop("targetManifestSha256")
+            api.write_json_file(root / "jobs/first.json", job)
+            self.assertEqual(client.post("/maintenance/jobs/first/retry").status_code, 409)
 
     def test_pending_upstream_refresh_survives_local_scan(self):
         api = self.api

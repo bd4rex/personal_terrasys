@@ -13,6 +13,7 @@ $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 . (Join-Path $PSScriptRoot "catalog-utils.ps1")
 . (Join-Path $PSScriptRoot "shared-index-support.ps1")
+. (Join-Path $PSScriptRoot "recovery-checks.ps1")
 $switchJournal = Join-Path $root "data/maintenance/shared-index-switch.json"
 $services = Join-Path $root "services"
 $compose = Join-Path $services "docker-compose.yml"
@@ -22,10 +23,11 @@ if ($ResumeCandidateId -and $ResumeCandidateId -notmatch '^\d{8}-\d{6}$') {
 }
 $timestamp = if ($ResumeCandidateId) { $ResumeCandidateId } else { Get-Date -Format "yyyyMMdd-HHmmss" }
 $audit = Join-Path $root "runtime\index-rebuild\$timestamp"
-$capabilityRoot = Join-Path $root "raw\osm\china"
+$capabilityRoot = Join-Path $audit 'source'
+$publishedCore = Join-Path $root 'raw/osm/china'
+$candidateRecord = Join-Path $audit 'candidate.json'
 $capabilitySource = Join-Path $capabilityRoot "terrasys-core-latest.osm.pbf"
 $capabilityManifestPath = Join-Path $capabilityRoot "terrasys-core.manifest.json"
-$activeRoutingDefault = Join-Path $root "products\routing\valhalla"
 $elevationRoot = Join-Path $root "products\elevation"
 $routingVersions = Join-Path $root "products\routing\versions"
 $candidateRouting = Join-Path $audit "candidate-valhalla"
@@ -68,7 +70,10 @@ function Read-DotEnv {
 function Invoke-Compose([string[]]$Arguments, [string]$Operation) {
   Push-Location $services
   try {
-    & docker compose --env-file $envFile -f $compose --profile advanced @Arguments
+    $files = @('-f', $compose)
+    $override = Join-Path $services 'docker-compose.override.yml'
+    if (Test-Path -LiteralPath $override) { $files += @('-f', $override) }
+    & docker compose --env-file $envFile @files --profile advanced @Arguments
     Assert-NativeSuccess $Operation
   }
   finally { Pop-Location }
@@ -80,35 +85,6 @@ function Get-ActiveMount([string]$Container, [string]$Destination, [string]$Prop
   $mount = $inspect.Mounts | Where-Object { $_.Destination -eq $Destination } | Select-Object -First 1
   if (-not $mount) { throw "$Container does not mount $Destination." }
   return [string]$mount.$Property
-}
-
-function Get-CapabilityValidationPoints {
-  $manifestPath = Join-Path $capabilityRoot "terrasys-core.manifest.json"
-  if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) {
-    throw "Capability-source manifest is missing: $manifestPath"
-  }
-  $manifest = Get-Content -Raw -LiteralPath $manifestPath | ConvertFrom-Json
-  $catalog = Get-TerraSysExpandedCatalog -Root $root
-  $datasets = @{}
-  foreach ($dataset in @($catalog.datasets)) { $datasets[[string]$dataset.id] = $dataset }
-
-  $points = @()
-  foreach ($input in @($manifest.inputs)) {
-    $id = [string]$input.id
-    $dataset = $datasets[$id]
-    if (-not $dataset -or @($dataset.bounds).Count -ne 4) {
-      throw "Installed capability input $id has no usable catalog bounds."
-    }
-    $bounds = @($dataset.bounds | ForEach-Object { [double]$_ })
-    $points += [pscustomobject][ordered]@{
-      id = $id
-      label = if ($dataset.name) { [string]$dataset.name } else { $id }
-      latitude = ($bounds[1] + $bounds[3]) / 2
-      longitude = ($bounds[0] + $bounds[2]) / 2
-    }
-  }
-  if ($points.Count -lt 1) { throw "No validation point could be derived from the installed map packs." }
-  return $points
 }
 
 function New-CapabilitySourceLink([string]$Destination) {
@@ -145,26 +121,6 @@ function Wait-ContainerEndpoint([string]$Container, [string]$Url, [int]$TimeoutM
     Start-Sleep -Seconds 10
   }
   throw "$Label candidate did not become ready within $TimeoutMinutes minutes."
-}
-
-function Test-ValhallaCoverage([string]$Container, [object[]]$Points) {
-  foreach ($point in $Points) {
-    $payload = [ordered]@{
-      locations = @(
-        [ordered]@{ lat = [double]$point.latitude; lon = [double]$point.longitude },
-        [ordered]@{ lat = [double]$point.latitude + 0.02; lon = [double]$point.longitude + 0.03 }
-      )
-      costing = "auto"
-      units = "kilometers"
-    } | ConvertTo-Json -Depth 5 -Compress
-    $encoded = [uri]::EscapeDataString($payload)
-    $response = docker exec $Container curl -fsS --max-time 30 "http://127.0.0.1:8002/route?json=$encoded"
-    Assert-NativeSuccess "Testing Valhalla coverage for $($point.label)"
-    $route = ($response -join "") | ConvertFrom-Json
-    if (-not $route.trip -or @($route.trip.legs).Count -lt 1) {
-      throw "Valhalla returned no route for installed map pack $($point.id)."
-    }
-  }
 }
 
 function Wait-Healthy([string]$Container, [int]$TimeoutMinutes) {
@@ -226,7 +182,15 @@ if (-not (Get-Command docker -ErrorAction SilentlyContinue)) { throw "Docker is 
 docker info *> $null
 Assert-NativeSuccess "Checking Docker"
 
-Repair-TerraSysIndexSwitch -Root $root -ReconcileServices
+if ($env:NOMINATIM_VOLUME_NAME -or $env:VALHALLA_DATA_PATH) { throw 'Remove process overrides for shared index mounts before switching.' }
+$indexMaintenance = Split-Path -Parent $statePath
+New-Item -ItemType Directory -Force -Path $indexMaintenance | Out-Null
+$buildLock = [IO.File]::Open((Join-Path $indexMaintenance 'shared-index-build.lock'), 'OpenOrCreate','ReadWrite','None')
+try {
+$guard = Enter-TerraSysServiceStart -Root $root
+try { Repair-TerraSysIndexSwitch -Root $root -ReconcileServices }
+finally { $guard.Dispose() }
+if (-not $ResumeCandidateId -and (Test-Path -LiteralPath $audit)) { throw 'Candidate ID collision. Retry with a new timestamp.' }
 New-Item -ItemType Directory -Force -Path $audit, $routingVersions, (Split-Path -Parent $statePath) | Out-Null
 if ($MaintenanceJobId) { [IO.File]::WriteAllText((Join-Path $audit "maintenance-job-id.txt"), $MaintenanceJobId, $utf8) }
 
@@ -235,30 +199,21 @@ try {
   $previousRoutingPath = Get-ActiveMount "terrasys-valhalla" "/custom_files" "Source"
   if (-not $previousNominatimVolume -or -not $previousRoutingPath) { throw "The active index pointers could not be identified." }
   $report.previous = [ordered]@{ nominatimVolume = $previousNominatimVolume; valhallaPath = $previousRoutingPath }
+  $previousManifestHash = (Get-FileHash -LiteralPath (Join-Path $publishedCore 'terrasys-core.manifest.json')).Hash
 
-  # Migrate legacy state before the candidate source replaces the source
-  # manifest. This keeps the active coverage distinct from work in progress.
-  if ((Test-Path -LiteralPath $statePath -PathType Leaf) -and (Test-Path -LiteralPath $capabilityManifestPath -PathType Leaf)) {
-    $activeState = Get-Content -Raw -LiteralPath $statePath | ConvertFrom-Json
-    if (-not $activeState.inputs) {
-      $activeManifest = Get-Content -Raw -LiteralPath $capabilityManifestPath | ConvertFrom-Json
-      $activeState | Add-Member -NotePropertyName inputs -NotePropertyValue @($activeManifest.inputs) -Force
-      $activeState | Add-Member -NotePropertyName sourceSha256 -NotePropertyValue ([string]$activeManifest.product.sha256) -Force
-      [IO.File]::WriteAllText($statePath, ($activeState | ConvertTo-Json -Depth 8), $utf8)
-    }
+  $guard = $null
+  $switchRecord = $null
+  if (Test-Path -LiteralPath $candidateRoutingFinal) {
+    if (-not $ResumeCandidateId -or (Test-Path -LiteralPath $candidateRouting) -or $previousRoutingPath -eq $candidateRoutingFinal -or
+        $previousNominatimVolume -eq $candidateNominatimVolume) { throw 'This index version is already published or in use.' }
+    $null = Assert-TerraSysCandidateIdentity $root $audit $candidateRoutingFinal $candidateNominatimVolume
+    Move-Item -LiteralPath $candidateRoutingFinal -Destination $candidateRouting
   }
 
   if ($ResumeCandidateId) {
     Write-Host "Resuming completed shared-index candidates from $ResumeCandidateId..."
-    if (-not (Test-Path -LiteralPath $capabilitySource -PathType Leaf)) { throw "The shared capability source is missing." }
-    $validationPoints = @(Get-CapabilityValidationPoints)
-    foreach ($name in @("terrasys-core-latest.osm.pbf", "valhalla_tiles.tar", "valhalla.json")) {
-      if (-not (Test-Path -LiteralPath (Join-Path $candidateRouting $name) -PathType Leaf)) {
-        throw "Resumable Valhalla candidate is missing $name."
-      }
-    }
-    docker volume inspect $candidateNominatimVolume *> $null
-    Assert-NativeSuccess "Finding the resumable Nominatim volume"
+    $candidateCapabilityManifest = Assert-TerraSysCandidateIdentity $root $audit $candidateRouting $candidateNominatimVolume
+    $validationPoints = @(Get-TerraSysIndexProbes $root $candidateCapabilityManifest.inputs)
     Remove-CandidateContainers
 
     $resumeValhallaArgs = @(
@@ -273,7 +228,7 @@ try {
     & docker @resumeValhallaArgs | Out-Null
     Assert-NativeSuccess "Starting the resumable Valhalla candidate"
     Wait-ContainerEndpoint $candidateValhallaContainer "http://127.0.0.1:8002/status" 20 "Valhalla"
-    Test-ValhallaCoverage $candidateValhallaContainer $validationPoints
+    $validatedPoints = @(Test-TerraSysRouteProbes $candidateValhallaContainer $validationPoints)
     docker stop -t 30 $candidateValhallaContainer | Out-Null
     Assert-NativeSuccess "Stopping the resumable Valhalla candidate"
 
@@ -294,9 +249,13 @@ try {
   }
   else {
   Write-Host "Building a shared source snapshot; active services remain online..."
-  & (Join-Path $PSScriptRoot "build-capability-source.ps1")
+  & (Join-Path $PSScriptRoot "build-capability-source.ps1") -CandidateId $timestamp
   if (-not (Test-Path -LiteralPath $capabilitySource -PathType Leaf)) { throw "The shared source snapshot was not created." }
-  $validationPoints = @(Get-CapabilityValidationPoints)
+  $candidateCapabilityManifest = Get-Content -Encoding UTF8 -Raw -LiteralPath $capabilityManifestPath | ConvertFrom-Json
+  Assert-TerraSysIndexInputs $root $candidateCapabilityManifest
+  $validationPoints = @(Get-TerraSysIndexProbes $root $candidateCapabilityManifest.inputs)
+  $token = [guid]::NewGuid().ToString('N')
+  $manifestDigest = (Get-FileHash -LiteralPath $capabilityManifestPath).Hash
 
   Write-Host "Building Valhalla candidate in isolation; active routing remains online..."
   & (Join-Path $PSScriptRoot "sync-elevation.ps1")
@@ -315,7 +274,7 @@ try {
   & docker @valhallaArgs | Out-Null
   Assert-NativeSuccess "Starting the Valhalla candidate"
   Wait-ContainerEndpoint $candidateValhallaContainer "http://127.0.0.1:8002/status" $ValhallaTimeoutMinutes "Valhalla"
-  Test-ValhallaCoverage $candidateValhallaContainer $validationPoints
+  $validatedPoints = @(Test-TerraSysRouteProbes $candidateValhallaContainer $validationPoints)
   if (-not (Test-Path -LiteralPath (Join-Path $candidateRouting "valhalla_tiles.tar") -PathType Leaf)) { throw "Valhalla candidate has no tile archive." }
   docker stop -t 30 $candidateValhallaContainer | Out-Null
   Assert-NativeSuccess "Stopping the validated Valhalla candidate"
@@ -328,8 +287,13 @@ try {
   Write-Host "Building Nominatim candidate in an isolated, resource-limited volume; active search remains online..."
   $dotenv = Read-DotEnv
   if (-not $dotenv.ContainsKey("NOMINATIM_PASSWORD") -or -not $dotenv.NOMINATIM_PASSWORD) { throw "NOMINATIM_PASSWORD is missing from services/.env." }
-  & docker volume create --label "terrasys.role=shared-index-candidate" --label "terrasys.maintenance-job=$MaintenanceJobId" $candidateNominatimVolume | Out-Null
+  & docker volume create --label "terrasys.candidate=$token" --label "terrasys.source=$($candidateCapabilityManifest.product.sha256)" --label "terrasys.role=shared-index-candidate" --label "terrasys.maintenance-job=$MaintenanceJobId" $candidateNominatimVolume | Out-Null
   Assert-NativeSuccess "Creating the Nominatim candidate volume"
+  Write-TerraSysMapJournal $candidateRecord @{
+    schemaVersion=1; volume=$candidateNominatimVolume; token=$token
+    manifestSha256=$manifestDigest; sourceSha256=$candidateCapabilityManifest.product.sha256
+    routingSha256=(Get-FileHash -LiteralPath (Join-Path $candidateRouting 'valhalla_tiles.tar')).Hash
+  }
   $nominatimArgs = @(
     "run", "-d", "--name", $candidateNominatimContainer,
     "--label", "terrasys.role=shared-index-candidate", "--label", "terrasys.maintenance-job=$MaintenanceJobId",
@@ -347,32 +311,37 @@ try {
   Wait-ContainerEndpoint $candidateNominatimContainer "http://127.0.0.1:8080/status" $NominatimTimeoutMinutes "Nominatim"
   }
 
-  $candidateCapabilityManifest = Get-Content -Raw -LiteralPath $capabilityManifestPath | ConvertFrom-Json
-
   Write-Host "Validating candidate databases before switching..."
   docker exec -u nominatim $candidateNominatimContainer nominatim admin --check-database
   Assert-NativeSuccess "Checking the Nominatim candidate database"
-  foreach ($point in $validationPoints) {
-    $latitude = ([double]$point.latitude).ToString([Globalization.CultureInfo]::InvariantCulture)
-    $longitude = ([double]$point.longitude).ToString([Globalization.CultureInfo]::InvariantCulture)
-    $response = docker exec $candidateNominatimContainer curl -fsS --max-time 20 "http://127.0.0.1:8080/reverse?lat=$latitude&lon=$longitude&format=jsonv2"
-    Assert-NativeSuccess "Testing Nominatim coverage for $($point.label)"
-    if (-not (($response -join "") | ConvertFrom-Json).display_name) {
-      throw "Nominatim returned no result for installed map pack $($point.id) at $latitude,$longitude."
-    }
+  Assert-TerraSysReverseProbes $candidateNominatimContainer $validatedPoints
+  $candidateCapabilityManifest = Assert-TerraSysCandidateIdentity $root $audit $candidateRouting $candidateNominatimVolume
+  $guard = Enter-TerraSysServiceStart -Root $root
+  if ((Test-Path -LiteralPath $switchJournal) -or
+      (Get-FileHash -LiteralPath (Join-Path $publishedCore 'terrasys-core.manifest.json')).Hash -ne $previousManifestHash -or
+      (Get-ActiveMount 'terrasys-nominatim' '/var/lib/postgresql/16/main' 'Name') -ne $previousNominatimVolume -or
+      (Get-ActiveMount 'terrasys-valhalla' '/custom_files' 'Source') -ne $previousRoutingPath) {
+    throw 'Active indexes changed during the candidate build.'
   }
-
+  Assert-TerraSysIndexInputs $root $candidateCapabilityManifest
   Write-Host "Promoting validated candidates and switching active pointers..."
   docker rm $candidateValhallaContainer | Out-Null
-  docker rm -f $candidateNominatimContainer | Out-Null
+  Assert-NativeSuccess 'Detaching candidate routing directory'
+  docker stop --time 120 $candidateNominatimContainer | Out-Null
+  Assert-NativeSuccess 'Stopping the validated Nominatim candidate'
+  docker rm $candidateNominatimContainer | Out-Null
+  Assert-NativeSuccess 'Detaching candidate database'
   Move-Item -LiteralPath $candidateRouting -Destination $candidateRoutingFinal
   $routingPromoted = $true
   $switchId = [guid]::NewGuid().ToString('N')
   $switchRecord = @{
+    candidateId = $timestamp
+    originalFiles = @(Save-TerraSysPreviousCore $root $audit $switchId)
     schemaVersion = 1; id = $switchId; pid = $PID; jobId = $MaintenanceJobId; previous = $report.previous
     next = @{ nominatimVolume = $candidateNominatimVolume; valhallaPath = $candidateRoutingFinal }
   }
   Write-TerraSysMapJournal $switchJournal $switchRecord
+  Set-TerraSysPublishedCore -Root $root -Record $switchRecord
   Set-TerraSysIndexPointers $envFile $candidateNominatimVolume $candidateRoutingFinal
   $switchStarted = Get-Date
   Invoke-Compose @("up", "-d", "--force-recreate", "nominatim", "valhalla") "Activating the validated shared indexes"
@@ -395,31 +364,37 @@ try {
     activatedAt = [DateTimeOffset]::Now.ToString("o")
     active = $report.active
     previous = $report.previous
-    source = $capabilitySource
+    source = Join-Path $publishedCore 'terrasys-core-latest.osm.pbf'
+    probes = $validatedPoints
     sourceSha256 = [string]$candidateCapabilityManifest.product.sha256
     inputs = @($candidateCapabilityManifest.inputs)
     lastBuildMapAvailable = $true
     switchSeconds = $report.switchSeconds
   }
+  Assert-TerraSysIndexInputs $root $candidateCapabilityManifest
   Write-TerraSysMapJournal $statePath $state
   $report.success = $true
   Remove-Item -LiteralPath $switchJournal -Force -ErrorAction SilentlyContinue
+  if (-not (Test-Path -LiteralPath $switchJournal)) { Remove-TerraSysCoreSnapshots $root $switchRecord -Committed }
   Write-Host "Candidate indexes are active. The old versions are retained for rollback."
 }
 catch {
   $report.error = $_.Exception.Message
   Write-Warning "Candidate rebuild failed. Checking previous index pointers."
   Remove-CandidateContainers
-  if ($report.switched -or $routingPromoted) {
+  if (-not $report.success -and $routingPromoted -and (Test-Path -LiteralPath $switchJournal)) {
     try {
+      Set-TerraSysPublishedCore -Root $root -Record $switchRecord -Rollback
       Restore-ActivePointers
-      Remove-Item -LiteralPath $switchJournal -Force -ErrorAction SilentlyContinue
+      Remove-Item -LiteralPath $switchJournal -Force
+      Remove-TerraSysCoreSnapshots $root $switchRecord
     }
     catch { Write-Warning "Automatic pointer rollback also failed: $($_.Exception.Message)" }
   }
   throw
 }
 finally {
+  if ($guard) { $guard.Dispose() }
   $report.completedAt = [DateTimeOffset]::Now.ToString("o")
   [IO.File]::WriteAllText((Join-Path $audit "report.json"), ($report | ConvertTo-Json -Depth 8), $utf8)
 }
@@ -432,3 +407,5 @@ if ($report.success) {
     Write-Warning "The new indexes are active, but obsolete-version cleanup needs attention: $($_.Exception.Message)"
   }
 }
+}
+finally { $buildLock.Dispose() }

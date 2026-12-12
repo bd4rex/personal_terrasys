@@ -88,7 +88,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File D:\TerraSys\tests\run-suite.
 
 地图包支持校验、更新、受保护删除、清单导出、启用/停用、重建和浏览。停用保留文件但立即停止渲染，并使共享索引范围变旧。若索引覆盖全部启用包但包含多余旧范围，搜索/路线仍可服务但提示清理重建；缺少任一启用包时会阻止共享能力，直到重建完成。
 
-区域包构建、更新、重建、删除、启用或停用改变活动范围后，系统自动排入天气与航海两个轻量派生任务。OSM Carto 与共享搜索/路线属于重型蓝绿重建，保持显式操作；资源页按区域显示待同步状态，不能用服务整体健康掩盖范围变化。
+工作器完成区域构建、更新、重建、删除或回退后会排入地形、天气、航海、Carto 和共享索引任务。单独启用或停用区域时，系统只自动排入前三项，资源页会标出需重建的索引。
 
 维护状态位于 `D:\TerraSys\data\maintenance`：
 
@@ -139,6 +139,10 @@ D:\TerraSys\region-pack.cmd Remove -PackId jiangsu -ConfirmRemove
 
 共享索引切换会一次性更新 `services/.env` 中的两个配置项。恢复完成前保留 `data/maintenance/shared-index-switch.json` 和新旧两套数据。正常启动会依据最后一次提交的状态恢复配置，切换中的取消请求会等待切换结束。
 
+如果地图已回退但后续任务入队失败，原任务的“重试”只补排缺少的工作。旧任务没有目标摘要，或目标已不在当前版和上一版中时，需重新选择版本。清理脚本保留当前、回退、暂存和使用中的 PBF。高程清单只更新时间时复用瓦片，高程数据变化后最多保留两个缓存版本。
+
+共享索引和 Carto 版本切换期间保留 `data/maintenance` 下的切换日志。个人恢复或离线恢复未完成时，先处理对应的恢复日志，再启动或重建服务。详见[离线恢复指南](OFFLINE_RECOVERY.zh-CN.md)。
+
 ### 重建共享搜索与路线索引
 
 ```powershell
@@ -148,10 +152,14 @@ D:\TerraSys\rebuild-shared-indexes.cmd -ConfirmRebuild
 
 操作分别构建资源受限的 Valhalla 候选和 Nominatim 候选卷。活动地图、搜索和路线继续服务；候选通过健康、数据库、地址、反查和路线检查后才切换。成功后保留一个上一版本，失败或取消不改变活动指针。
 
-恢复已验证但后续配置失败的候选：
+已有活动索引时，单独运行 `build-capability-source` 会生成 `terrasys-core-preview`，`prepare-advanced` 会保留正在使用的共享源。发布新覆盖范围请使用已确认的共享重建命令。
+
+构建时，源文件与清单保存在 `runtime/index-rebuild/<时间戳>/source`，发布成功后清理临时副本。仅在 `candidate.json`、源文件、路线归档、对应数据库卷都存在且未改变时才可续跑。脚本会核对地图输入、摘要和卷标识。缺少记录或输入发生变化时，请重新构建。
+
+如果后续配置失败，可用下列命令续跑该候选。请将示例时间戳替换为实际目录名。
 
 ```powershell
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File D:\TerraSys\scripts\rebuild-shared-indexes.ps1 -ResumeCandidateId YYYYMMDD-HHMMSS
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File D:\TerraSys\scripts\rebuild-shared-indexes.ps1 -ConfirmRebuild -ResumeCandidateId YYYYMMDD-HHMMSS
 ```
 
 已有验证恢复包后，先计划再明确清理旧索引：
@@ -242,5 +250,5 @@ Range 命令应返回 `206 Partial Content`。
 - 个人数据缺失：检查 `/api/status` 和 API/PostGIS 日志，取 dump 前不要重建卷。
 - 密码变化：运行 `start-terrasys.cmd` 同步角色并应用迁移。
 - 区域构建中断：只清理暂存文件和对应临时目录，不删除已安装 PMTiles。
-- 共享索引中断：确认没有活动任务后才能清理候选缓存，不删除 `.env` 指向的活动卷/路径。
+- 共享索引中断后，请保留切换日志、候选目录和 `.env` 指向的数据。完成恢复且无需继续构建时，才能清理候选缓存。
 - 路线或地形不可用：检查活动 Valhalla 归档、`products/elevation` 和容器日志；可运行 `powershell -ExecutionPolicy Bypass -File scripts/sync-elevation.ps1` 补齐所有已启用区域的全球来源 HGT，高程生成的地形 PNG 可再生。
