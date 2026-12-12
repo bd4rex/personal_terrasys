@@ -1,6 +1,7 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const { chromium } = require("playwright");
+const { routeVectorMetadata } = require("./map-provider-fixtures.cjs");
 
 const chromeCandidates = [
   "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
@@ -29,6 +30,7 @@ function compareWithBaseline(metric, currentValue) {
   const browser = await chromium.launch(launchOptions);
   const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
   const page = await context.newPage();
+  await routeVectorMetadata(page, baseUrl);
   const startedAt = Date.now();
   const failures = [];
   let mapPackRequests = 0;

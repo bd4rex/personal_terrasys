@@ -1,6 +1,7 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const { chromium } = require("playwright");
+const { captureMap, liveProviders, osmTile, routeRasterTiles, routeVectorMetadata } = require("./map-provider-fixtures.cjs");
 
 const chromeCandidates = [
   "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
@@ -13,11 +14,23 @@ const outputDir = path.resolve(__dirname, "..", "runtime", "ui-smoke");
 const baseUrl = process.env.TERRASYS_UI_URL || "http://127.0.0.1:8080";
 fs.mkdirSync(outputDir, { recursive: true });
 
+async function waitForVectorMap(page) {
+  await page.waitForFunction(() => {
+    const map = window.__terrasysMapInstance;
+    return map?.isSourceLoaded("online-openfreemap")
+      && map.queryRenderedFeatures().some((feature) => feature.source === "online-openfreemap");
+  }, null, { timeout: 25000 });
+}
+
 (async () => {
   const launchOptions = { headless: true, args: ["--no-proxy-server"] };
   if (executablePath) launchOptions.executablePath = executablePath;
   const browser = await chromium.launch(launchOptions);
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+  console.log(liveProviders ? "Using live OSM and OpenFreeMap endpoints." : "Using local Carto and PMTiles fixtures for online providers.");
+  await page.addInitScript(captureMap);
+  await routeVectorMetadata(page, baseUrl);
+  await routeRasterTiles(page, baseUrl);
   const errors = [];
   page.on("pageerror", (error) => errors.push(error.message));
   page.on("console", (message) => {
@@ -69,11 +82,15 @@ fs.mkdirSync(outputDir, { recursive: true });
   await page.locator("#legendCloseButton").click();
   await page.locator("#onlineMapShortcut").click();
   await page.screenshot({ path: path.join(outputDir, "map-source-menu-japan.png") });
-  await page.locator('#mapSourcePopover [data-online-provider="osm"]').click();
+  await Promise.all([
+    page.waitForResponse((response) => osmTile.test(response.url()) && response.ok()
+      && response.headers()["content-type"]?.startsWith("image/png"), { timeout: 15000 }),
+    page.locator('#mapSourcePopover [data-online-provider="osm"]').click()
+  ]);
   if (await page.locator("#onlineMapShortcut").getAttribute("aria-pressed") !== "true") {
     throw new Error("Online OSM view did not become active.");
   }
-  await page.waitForFunction(() => document.querySelector("#onlineMapShortcut")?.title.includes("已连接"), null, { timeout: 15000 });
+  await page.waitForFunction(() => document.querySelector("#onlineMapShortcut")?.title.includes("OSM 标准地图已连接"), null, { timeout: 15000 });
   const toastBox = await page.locator("#toast").boundingBox();
   const shortcutBox = await page.locator("#onlineMapShortcut").boundingBox();
   if (toastBox && shortcutBox) {
@@ -93,7 +110,8 @@ fs.mkdirSync(outputDir, { recursive: true });
 
   await page.locator("#onlineMapShortcut").click();
   await page.locator('#mapSourcePopover [data-online-provider="openfreemap"]').click();
-  await page.waitForFunction(() => document.querySelector("#onlineMapShortcut")?.title.includes("OpenFreeMap") && document.querySelector('[data-online-provider="openfreemap"]')?.classList.contains("active"), null, { timeout: 25000 });
+  await page.waitForFunction(() => document.querySelector("#onlineMapShortcut")?.title.includes("OpenFreeMap 已连接") && document.querySelector('[data-online-provider="openfreemap"]')?.classList.contains("active"), null, { timeout: 25000 });
+  await waitForVectorMap(page);
   if (await page.locator('#mapSourcePopover [data-theme].active').count() !== 0) {
     throw new Error("An offline base-map style still appears active while OpenFreeMap is rendering.");
   }
@@ -133,6 +151,7 @@ fs.mkdirSync(outputDir, { recursive: true });
   }
 
   const cartoLagPage = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+  await routeVectorMetadata(cartoLagPage, baseUrl);
   let cartoLagTileRequests = 0;
   let cartoLagVectorRequests = 0;
   cartoLagPage.on("request", (request) => {
@@ -164,6 +183,8 @@ fs.mkdirSync(outputDir, { recursive: true });
   await cartoLagPage.close();
 
   const fallbackPage = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+  await fallbackPage.addInitScript(captureMap);
+  await routeVectorMetadata(fallbackPage, baseUrl);
   await fallbackPage.route("https://tile.openstreetmap.org/**", (route) => route.abort("internetdisconnected"));
   await fallbackPage.addInitScript(() => {
     localStorage.setItem("terrasys-online-map", "true");
@@ -175,6 +196,7 @@ fs.mkdirSync(outputDir, { recursive: true });
     const shortcut = document.querySelector("#onlineMapShortcut");
     return shortcut?.title.includes("OpenFreeMap") && shortcut.classList.contains("fallback");
   }, null, { timeout: 25000 });
+  await waitForVectorMap(fallbackPage);
   if (!(await fallbackPage.locator("#onlineMapShortcut").evaluate((button) => button.classList.contains("fallback")))) {
     throw new Error("OSM failure did not switch to the OpenFreeMap vector fallback.");
   }
@@ -225,6 +247,7 @@ fs.mkdirSync(outputDir, { recursive: true });
   }
 
   const taiwanPage = await browser.newPage({ viewport: { width: 760, height: 900 } });
+  await routeVectorMetadata(taiwanPage, baseUrl);
   await taiwanPage.goto(`${baseUrl}/?coverage=gf-taiwan`, { waitUntil: "load" });
   await taiwanPage.locator("#coveragePrompt").waitFor({ state: "visible", timeout: 30000 });
   const taiwanPrompt = await taiwanPage.locator("#coveragePromptTitle").textContent();
@@ -240,23 +263,11 @@ fs.mkdirSync(outputDir, { recursive: true });
   await taiwanPage.close();
 
   const movementPage = await browser.newPage({ viewport: { width: 1280, height: 720 } });
+  await movementPage.addInitScript(captureMap);
+  await routeVectorMetadata(movementPage, baseUrl);
   await movementPage.addInitScript(() => {
     localStorage.setItem("terrasys-online-map", "false");
     localStorage.setItem("terrasys-theme", "osm-carto");
-    window.__terrasysMapInstance = null;
-    Object.defineProperty(window, "maplibregl", {
-      configurable: true,
-      set(value) {
-        const MapLibreMap = value.Map;
-        value.Map = class TestMap extends MapLibreMap {
-          constructor(...args) {
-            super(...args);
-            window.__terrasysMapInstance = this;
-          }
-        };
-        Object.defineProperty(window, "maplibregl", { configurable: true, writable: true, value });
-      }
-    });
   });
   await movementPage.goto(`${baseUrl}/?lon=118.89574&lat=32.05272&zoom=6&overview-regression=1`, { waitUntil: "load" });
   await movementPage.waitForFunction(() => document.querySelector("#systemState")?.textContent === "本地在线", null, { timeout: 30000 });

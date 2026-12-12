@@ -7,6 +7,7 @@ param(
   [string]$KitDirectory = "",
   [string]$RecoveryContext = $env:TERRASYS_RECOVERY_CONTEXT,
   [string]$PythonExecutable = "",
+  [switch]$LiveMapProviders,
   [switch]$SkipImageBuild
 )
 
@@ -63,6 +64,7 @@ function Invoke-BrowserTest {
     "run", "--rm", "--shm-size", "1g",
     "--network", "container:terrasys-web",
     "-e", "TERRASYS_UI_URL=$BrowserBaseUrl",
+    "-e", "TERRASYS_LIVE_MAP_PROVIDERS=$([int]$LiveMapProviders.IsPresent)",
     "-v", "${runtimePath}:/work/runtime",
     "--entrypoint", "node",
     $UiImage,

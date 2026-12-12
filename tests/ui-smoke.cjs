@@ -1,6 +1,7 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const { chromium } = require("playwright");
+const { captureMap, routeVectorMetadata } = require("./map-provider-fixtures.cjs");
 
 const chromeCandidates = [
   "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
@@ -36,23 +37,9 @@ fs.mkdirSync(outputDir, { recursive: true });
   page.on("request", (request) => {
     if (request.url().includes("/osm-carto/tile/")) localCartoRequestCount += 1;
   });
-  await page.addInitScript(() => {
-    localStorage.setItem("giss-route-recents", "[]");
-    window.__terrasysMapInstance = null;
-    Object.defineProperty(window, "maplibregl", {
-      configurable: true,
-      set(value) {
-        const MapLibreMap = value.Map;
-        value.Map = class TestMap extends MapLibreMap {
-          constructor(...args) {
-            super(...args);
-            window.__terrasysMapInstance = this;
-          }
-        };
-        Object.defineProperty(window, "maplibregl", { configurable: true, writable: true, value });
-      }
-    });
-  });
+  await page.addInitScript(captureMap);
+  await page.addInitScript(() => localStorage.setItem("giss-route-recents", "[]"));
+  await routeVectorMetadata(page, baseUrl);
   // Keep the UI interaction isolated. The full API smoke test runs real verification jobs.
   const jobsUrl = new URL("/api/maintenance/jobs", baseUrl).href;
   const verifyJob = { id: "ui-verify-job", resourceId: "jiangsu", action: "verify", label: "江苏地图包", status: "queued" };

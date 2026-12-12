@@ -36,6 +36,8 @@ pwsh -NoProfile -File ./tests/run-suite.ps1 -Profile recovery -RecoveryContext t
 
 浏览器层会构建 `terrasys-ui-test:suite`，并与 `terrasys-web` 共享网络命名空间。每个浏览器容器为 Chromium 设置 1 GiB 共享内存上限。重复测试时可用 `-SkipImageBuild` 复用已构建镜像。测试脚本或基线有变化时需重新构建。
 
+Playwright 默认用一幅本地 Carto PNG 模拟 OSM 瓦片，并通过 OpenFreeMap 的元数据将矢量请求指向本机全球 PMTiles。地图用例检查 PNG 响应、实际渲染的矢量要素，以及单源和双源中断后的回退。离线主界面和启动测试也使用本地矢量元数据，避免刷新页面时受公网请求影响。加上 `-Profile browser -LiveMapProviders` 可实测公网来源，单独运行浏览器脚本时可设置 `TERRASYS_LIVE_MAP_PROVIDERS=1`。公网超时会导致实测失败，模拟断网的环节仍保留。
+
 ## 回归覆盖
 
 用例目录把历史改进归纳为以下契约：

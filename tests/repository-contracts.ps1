@@ -336,8 +336,10 @@ foreach ($file in $browserTests) {
     Add-ContractFailure "UI-test Dockerfile does not copy $($file.Name)."
   }
 }
-if ($dockerfile -notmatch [regex]::Escape("tests/performance-baseline.json")) {
-  Add-ContractFailure "UI-test Dockerfile does not copy performance-baseline.json."
+foreach ($supportFile in @("performance-baseline.json", "map-provider-fixtures.cjs")) {
+  if ($dockerfile -notmatch [regex]::Escape("tests/$supportFile")) {
+    Add-ContractFailure "UI-test Dockerfile does not copy $supportFile."
+  }
 }
 $summary.BrowserTests = $browserTests.Count
 
