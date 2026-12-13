@@ -1,5 +1,7 @@
 const liveProviders = process.env.TERRASYS_LIVE_MAP_PROVIDERS === "1";
-const osmTile = /^https:\/\/tile\.openstreetmap\.org\/\d+\/\d+\/\d+\.png$/;
+const osmTile = /^(?:https:\/\/tile\.openstreetmap\.org|https?:\/\/[^/]+\/api\/map-tiles\/osm)\/\d+\/\d+\/\d+\.png$/;
+const vectorMetadata = /^(?:https:\/\/tiles\.openfreemap\.org|https?:\/\/[^/]+\/api\/map-tiles\/openfreemap)\/planet$/;
+const vectorTile = /^(?:https:\/\/tiles\.openfreemap\.org\/planet|https?:\/\/[^/]+\/api\/map-tiles\/openfreemap)\/[\w-]+\/\d+\/\d+\/\d+\.pbf$/;
 
 // Capture the real map before the app constructs it. The smoke tests query rendered features.
 function captureMap() {
@@ -18,12 +20,11 @@ function captureMap() {
   });
 }
 
-// MapLibre requests TileJSON even for a hidden source. Use real local vector tiles
-// so a resize/reload or a slow public provider cannot race the offline checks.
+// Exercise the same source selection and rendering paths without public network access.
 async function routeVectorMetadata(page, baseUrl) {
   if (liveProviders) return;
   const overview = new URL("/assets/overview/world-overview.pmtiles", baseUrl);
-  await page.route("https://tiles.openfreemap.org/planet", (route) => route.fulfill({
+  await page.route(vectorMetadata, (route) => route.fulfill({
     headers: { "access-control-allow-origin": "*" },
     json: { tilejson: "3.0.0", minzoom: 0, maxzoom: 7, tiles: [`pmtiles://${overview}/{z}/{x}/{y}`] }
   }));
@@ -42,4 +43,4 @@ async function routeRasterTiles(page, baseUrl) {
   }));
 }
 
-module.exports = { captureMap, liveProviders, osmTile, routeRasterTiles, routeVectorMetadata };
+module.exports = { captureMap, liveProviders, osmTile, vectorMetadata, vectorTile, routeRasterTiles, routeVectorMetadata };

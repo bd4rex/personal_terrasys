@@ -1,7 +1,7 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const { chromium } = require("playwright");
-const { captureMap, routeVectorMetadata } = require("./map-provider-fixtures.cjs");
+const { captureMap, osmTile, vectorMetadata, vectorTile } = require("./map-provider-fixtures.cjs");
 
 const chromeCandidates = [
   "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
@@ -36,10 +36,12 @@ fs.mkdirSync(outputDir, { recursive: true });
   });
   page.on("request", (request) => {
     if (request.url().includes("/osm-carto/tile/")) localCartoRequestCount += 1;
+    if ([osmTile, vectorMetadata, vectorTile].some((pattern) => pattern.test(request.url()))) {
+      errors.push("Offline browsing contacted a public basemap source.");
+    }
   });
   await page.addInitScript(captureMap);
   await page.addInitScript(() => localStorage.setItem("giss-route-recents", "[]"));
-  await routeVectorMetadata(page, baseUrl);
   // Keep the UI interaction isolated. The full API smoke test runs real verification jobs.
   const jobsUrl = new URL("/api/maintenance/jobs", baseUrl).href;
   const verifyJob = { id: "ui-verify-job", resourceId: "jiangsu", action: "verify", label: "江苏地图包", status: "queued" };
@@ -189,7 +191,7 @@ fs.mkdirSync(outputDir, { recursive: true });
   await page.waitForFunction(() => !/ft|mi|nm/.test(document.querySelector(".maplibregl-ctrl-scale")?.textContent || ""));
   const onlineSources = await page.evaluate(() => {
     const map = window.__terrasysMapInstance;
-    return ["online-osm", "online-openfreemap", "online-esri-imagery", "online-opentopomap"]
+    return ["online-osm", "online-esri-imagery", "online-opentopomap"]
       .map((id) => ({ id, source: Boolean(map.getSource(id)) }));
   });
   if (onlineSources.some((item) => !item.source)) {

@@ -28,6 +28,19 @@ NOMINATIM_IMAGE=mediagis/nominatim@sha256:7923a8e67197fc6d4f4ecb7c0e8bbedffeddcf
 
 The file is ignored by Git. `scripts/start-terrasys.ps1` creates a 32-byte random password if the file is missing and synchronizes it with the existing `gis` database role.
 
+## Optional proxy for online maps
+
+When browsers cannot reliably reach OSM Standard or OpenFreeMap, set `TERRASYS_MAP_PROXY=http://proxy.example.org:7890` in the server's `services/.env`. Replace the example with an HTTP CONNECT proxy reachable from the API container. Only proxies without authentication are supported. An empty value keeps direct browser access. Run these commands in the project directory and refresh the map after changing the setting.
+
+```sh
+docker compose -f services/docker-compose.yml up -d --build --no-deps api
+docker compose -f services/docker-compose.yml up -d --no-deps --force-recreate web
+```
+
+When `/api/map-packs` reports `onlineMapRelay` as `true`, the browser loads both providers through the site's `/api/map-tiles/` paths. The API connects over HTTPS only to those providers and forwards the referring origin without page coordinates or query parameters. nginx respects upstream caching directives with a 128 MiB cache inside the web container. Requests follow the current viewport. Offline startup makes no public basemap requests. Weather, AIS, regional downloads and other basemaps retain their network settings. Local maps remain available during outages.
+
+Restrict access to a trusted LAN or VPN. Keep attribution visible and avoid bulk downloads under the [OSM tile policy](https://operations.osmfoundation.org/policies/tiles/) and [OpenFreeMap usage guidance](https://openfreemap.org/). Run the [`-LiveMapProviders` test](../tests/README.md) to verify real tiles and fallback.
+
 ## Compose services
 
 The Compose project lives in `services/docker-compose.yml`.

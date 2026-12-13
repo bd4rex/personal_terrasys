@@ -1,7 +1,7 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const { chromium } = require("playwright");
-const { captureMap, liveProviders, osmTile, routeRasterTiles, routeVectorMetadata } = require("./map-provider-fixtures.cjs");
+const { captureMap, liveProviders, osmTile, vectorMetadata, vectorTile, routeRasterTiles, routeVectorMetadata } = require("./map-provider-fixtures.cjs");
 
 const chromeCandidates = [
   "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
@@ -82,11 +82,14 @@ async function waitForVectorMap(page) {
   await page.locator("#legendCloseButton").click();
   await page.locator("#onlineMapShortcut").click();
   await page.screenshot({ path: path.join(outputDir, "map-source-menu-japan.png") });
-  await Promise.all([
+  const [png] = await Promise.all([
     page.waitForResponse((response) => osmTile.test(response.url()) && response.ok()
       && response.headers()["content-type"]?.startsWith("image/png"), { timeout: 15000 }),
     page.locator('#mapSourcePopover [data-online-provider="osm"]').click()
   ]);
+  const pngBody = await png.body();
+  if (!pngBody.subarray(0, 8).equals(Buffer.from("89504e470d0a1a0a", "hex"))) throw new Error("OSM did not return a PNG.");
+  console.log("OSM PNG", png.status(), pngBody.length, "bytes", png.headers()["x-map-cache"] || "direct/fixture");
   if (await page.locator("#onlineMapShortcut").getAttribute("aria-pressed") !== "true") {
     throw new Error("Online OSM view did not become active.");
   }
@@ -109,7 +112,23 @@ async function waitForVectorMap(page) {
   await page.screenshot({ path: path.join(outputDir, "world-region-online.png") });
 
   await page.locator("#onlineMapShortcut").click();
-  await page.locator('#mapSourcePopover [data-online-provider="openfreemap"]').click();
+  const [metadata, vector] = await Promise.all([
+    page.waitForResponse((response) => vectorMetadata.test(response.url()) && response.ok(), { timeout: 15000 }),
+    liveProviders && page.waitForResponse((response) => vectorTile.test(response.url()) && response.ok(), { timeout: 20000 }),
+    page.locator('#mapSourcePopover [data-online-provider="openfreemap"]').click()
+  ]);
+  if (liveProviders) {
+    const tileJson = await metadata.json();
+    if (!tileJson.tiles?.length || !(await vector.body()).length) throw new Error("Missing live TileJSON or PBF.");
+    const relay = (await page.evaluate(() => fetch("/api/map-packs").then((r) => r.json()))).onlineMapRelay;
+    for (const response of [png, metadata, vector]) {
+      const url = new URL(response.url());
+      const sameOriginTile = url.origin === new URL(baseUrl).origin && url.pathname.startsWith("/api/map-tiles/");
+      if (sameOriginTile !== Boolean(relay)) throw new Error("Unexpected public map request path " + url.pathname);
+    }
+    console.log("OpenFreeMap TileJSON and PBF", metadata.status(), vector.status(), (await vector.body()).length,
+      "bytes", vector.headers()["x-map-cache"] || "direct");
+  }
   await page.waitForFunction(() => document.querySelector("#onlineMapShortcut")?.title.includes("OpenFreeMap 已连接") && document.querySelector('[data-online-provider="openfreemap"]')?.classList.contains("active"), null, { timeout: 25000 });
   await waitForVectorMap(page);
   if (await page.locator('#mapSourcePopover [data-theme].active').count() !== 0) {
@@ -151,7 +170,6 @@ async function waitForVectorMap(page) {
   }
 
   const cartoLagPage = await browser.newPage({ viewport: { width: 1440, height: 900 } });
-  await routeVectorMetadata(cartoLagPage, baseUrl);
   let cartoLagTileRequests = 0;
   let cartoLagVectorRequests = 0;
   cartoLagPage.on("request", (request) => {
@@ -185,7 +203,7 @@ async function waitForVectorMap(page) {
   const fallbackPage = await browser.newPage({ viewport: { width: 1440, height: 900 } });
   await fallbackPage.addInitScript(captureMap);
   await routeVectorMetadata(fallbackPage, baseUrl);
-  await fallbackPage.route("https://tile.openstreetmap.org/**", (route) => route.abort("internetdisconnected"));
+  await fallbackPage.route(osmTile, (route) => route.abort("internetdisconnected"));
   await fallbackPage.addInitScript(() => {
     localStorage.setItem("terrasys-online-map", "true");
     localStorage.setItem("terrasys-online-provider", "osm");
@@ -204,8 +222,8 @@ async function waitForVectorMap(page) {
   await fallbackPage.close();
 
   const degradedPage = await browser.newPage({ viewport: { width: 1440, height: 900 } });
-  await degradedPage.route("https://tile.openstreetmap.org/**", (route) => route.abort("internetdisconnected"));
-  await degradedPage.route("https://tiles.openfreemap.org/**", (route) => route.abort("internetdisconnected"));
+  await degradedPage.route(osmTile, (route) => route.abort("internetdisconnected"));
+  await degradedPage.route(vectorMetadata, (route) => route.abort("internetdisconnected"));
   await degradedPage.addInitScript(() => {
     localStorage.setItem("terrasys-online-map", "true");
     localStorage.setItem("terrasys-online-provider", "osm");
@@ -247,7 +265,6 @@ async function waitForVectorMap(page) {
   }
 
   const taiwanPage = await browser.newPage({ viewport: { width: 760, height: 900 } });
-  await routeVectorMetadata(taiwanPage, baseUrl);
   await taiwanPage.goto(`${baseUrl}/?coverage=gf-taiwan`, { waitUntil: "load" });
   await taiwanPage.locator("#coveragePrompt").waitFor({ state: "visible", timeout: 30000 });
   const taiwanPrompt = await taiwanPage.locator("#coveragePromptTitle").textContent();
@@ -264,7 +281,6 @@ async function waitForVectorMap(page) {
 
   const movementPage = await browser.newPage({ viewport: { width: 1280, height: 720 } });
   await movementPage.addInitScript(captureMap);
-  await routeVectorMetadata(movementPage, baseUrl);
   await movementPage.addInitScript(() => {
     localStorage.setItem("terrasys-online-map", "false");
     localStorage.setItem("terrasys-theme", "osm-carto");
