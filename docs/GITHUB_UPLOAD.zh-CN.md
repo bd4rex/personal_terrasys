@@ -39,7 +39,7 @@
 
 ## 发布流程
 
-版本发布时更新 [维护摘要](../scripts/release-maintenance.py)。在已启用中国近海 AIS 的部署主机上完成测试后，运行 `python3 scripts/release-maintenance.py --base-url http://localhost:8080`，按实际监听地址调整。审查输出后随发布提交到 `docs/maintenance/latest.json`。记录测试提交、服务健康、地图包校验、天气覆盖和各海域采样计数。零表示本次未收到符合条件的船位，接口失败显示为 `unavailable`。不要上传逐船数据、备份、原始日志或连接地址。平时的定时维护不会推送 GitHub。
+版本发布时更新 [维护摘要](maintenance/latest.json)。在已启用中国近海 AIS 的部署主机上完成测试后，运行 `python3 scripts/release-maintenance.py --base-url http://localhost:8080`，按实际监听地址调整。审查输出后随发布提交到 `docs/maintenance/latest.json`。记录测试提交、服务健康、地图包校验、天气覆盖和各海域采样计数。零表示本次未收到符合条件的船位，接口失败显示为 `unavailable`。不要上传逐船数据、备份、原始日志或连接地址。平时的定时维护不会推送 GitHub。
 
 工作区同时有运行时生成变更时，使用独立分支并显式暂存：
 

@@ -1,0 +1,90 @@
+{
+  "schemaVersion": 1,
+  "checkedAt": "2026-12-13T04:14:20+00:00",
+  "testedCommit": "0eed374025f1dd254238ef2599df91376384e736",
+  "servicesHealthy": {
+    "web": true,
+    "api": true,
+    "postgis": true,
+    "martin": true,
+    "kiwix": true,
+    "nominatim": true,
+    "valhalla": true,
+    "osm-carto": true
+  },
+  "workerOnline": true,
+  "mapPacks": [
+    {
+      "id": "jiangsu",
+      "enabled": true,
+      "sizeMatches": true,
+      "lastVerificationSucceeded": true
+    },
+    {
+      "id": "anhui",
+      "enabled": true,
+      "sizeMatches": true,
+      "lastVerificationSucceeded": true
+    },
+    {
+      "id": "shandong",
+      "enabled": true,
+      "sizeMatches": true,
+      "lastVerificationSucceeded": true
+    },
+    {
+      "id": "gf-north-korea",
+      "enabled": true,
+      "sizeMatches": true,
+      "lastVerificationSucceeded": true
+    },
+    {
+      "id": "gf-south-korea",
+      "enabled": true,
+      "sizeMatches": true,
+      "lastVerificationSucceeded": true
+    }
+  ],
+  "weather": {
+    "source": "Open-Meteo (CC BY 4.0)",
+    "generatedAt": "2026-12-13T04:09:02.772159+00:00",
+    "locations": 59,
+    "sevenDayForecasts": 59
+  },
+  "ais": {
+    "credits": [
+      "Open Waters AIS (https://openwaters.io/ais/faq/license/)",
+      "Data: AISHub contributors (https://www.aishub.net/)",
+      "Open Waters AIS volunteer database (ODbL 1.0)",
+      "Kystverket (NLOD)"
+    ],
+    "maxAgeMinutes": 20,
+    "samples": {
+      "pearlRiverEstuary": {
+        "status": "ok",
+        "vessels": 687,
+        "sampledAt": "2026-12-13T04:14:08.222172+00:00"
+      },
+      "taiwanStrait": {
+        "status": "ok",
+        "vessels": 934,
+        "sampledAt": "2026-12-13T04:14:10.477542+00:00"
+      },
+      "yangtzeEstuaryAndZhejiang": {
+        "status": "ok",
+        "vessels": 0,
+        "sampledAt": "2026-12-13T04:14:11.844390+00:00"
+      },
+      "bohaiAndYellowSea": {
+        "status": "ok",
+        "vessels": 0,
+        "sampledAt": "2026-12-13T04:14:13.153650+00:00"
+      },
+      "osloFjord": {
+        "status": "ok",
+        "vessels": 148,
+        "sampledAt": "2026-12-13T04:14:19.467375+00:00"
+      }
+    }
+  }
+}
