@@ -40,6 +40,7 @@ from starlette.types import Receive, Scope, Send
 
 from app.personal_export import gpx_document
 from app.live_layers import live_layers
+from app import map_tiles
 from app.resource_support import directory_usage, read_json_file, upstream_source_states, write_json_file
 
 
@@ -138,6 +139,7 @@ MAINTENANCE_ROOT.mkdir(parents=True, exist_ok=True)
 
 pool = ConnectionPool(DATABASE_URL, min_size=1, max_size=6, kwargs={"row_factory": dict_row})
 app = FastAPI(title="TerraSys Personal Data API", version="1.0.0", docs_url="/docs")
+app.include_router(map_tiles.router)
 RESOURCE_INVENTORY_REFRESH_LOCK = Lock()
 INVENTORY_SCHEDULER_LOCK = Lock()
 UPSTREAM_REFRESH_PENDING = False
@@ -2199,6 +2201,7 @@ def build_map_pack_payload(carto_ready: bool | None = None) -> dict[str, Any]:
         "independentProvinceCount": sum(1 for pack in provinces if pack["installed"]),
         "coveredProvinceCount": sum(1 for pack in provinces if pack["covered"]),
         "osmCartoPackIds": osm_carto_pack_ids,
+        "onlineMapRelay": bool(map_tiles.MAP_PROXY),
         "packs": packs,
         "legacyPackages": legacy_map_packages(catalog, packs),
     }

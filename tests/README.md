@@ -36,7 +36,7 @@ Full recovery uses a separate empty Docker engine on the same host with the kit 
 
 The browser profiles build `terrasys-ui-test:suite` and share the `terrasys-web` network namespace. Each browser container gets a 1 GiB shared memory limit for Chromium. Use `-SkipImageBuild` to reuse an existing image during repeated runs. Rebuild after changing a test or its baseline.
 
-By default, Playwright uses a local Carto PNG for the OSM source and directs OpenFreeMap metadata to the installed world PMTiles archive. The map test checks PNG delivery, rendered vector features, and fallback when one or both providers fail. The offline UI and startup tests also use local vector metadata to avoid external requests during reload. Use `-Profile browser -LiveMapProviders` to exercise live public endpoints, or set `TERRASYS_LIVE_MAP_PROVIDERS=1` when running a browser script directly. Public provider timeouts can fail that run. The injected outages still apply.
+By default, Playwright uses a local Carto PNG for OSM and the installed world PMTiles archive for OpenFreeMap. Offline UI checks fail if either provider is contacted. Use `-Profile full -LiveMapProviders` to check actual PNG, TileJSON and PBF delivery and vector rendering through the configured route. For a standalone browser script set `TERRASYS_LIVE_MAP_PROVIDERS=1`. Both modes test provider failures deliberately on separate pages. Timeouts in the live success case fail the run. See the [optional proxy configuration](../docs/CONFIGURATION.md).
 
 ## Regression coverage
 

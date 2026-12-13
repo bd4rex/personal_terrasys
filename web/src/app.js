@@ -58,6 +58,7 @@ const state = {
   onlineMapProvider: savedOnlineMapProvider,
   onlinePreferredProvider: savedOnlineMapProvider,
   onlineTileErrors: 0,
+  loadedOnlineSources: new WeakSet(),
   onlineVectorLayerIds: [],
   onlineFallbackAnnounced: false,
   onlineStatusTimer: null,
@@ -309,6 +310,28 @@ function createOnlineVectorStyle(theme = state.theme) {
       }
     }]
   }, theme);
+}
+
+// Adding a hidden vector source still triggers a TileJSON request. Mount it only
+// when OpenFreeMap is selected or OSM needs the fallback.
+function ensureOnlineVectorLayers() {
+  const map = state.map;
+  const sourceId = "online-openfreemap";
+  if (!map?.getLayer("weather-point")) return false;
+  const source = map.getSource(sourceId);
+  if (source) {
+    if (state.onlineMapStatus === "degraded") source.setUrl(state.resourceCatalog.onlineMaps.openFreeMapVector.url);
+    return true;
+  }
+  const generated = createOnlineVectorStyle();
+  if (!generated) return false;
+  map.addSource(sourceId, generated.style.sources[sourceId]);
+  const anchor = map.getLayer("online-osm-raster") ? "online-osm-raster" : "weather-point";
+  for (const layer of generated.style.layers.filter((item) => item.source === sourceId)) {
+    map.addLayer({ ...layer, layout: { ...layer.layout, visibility: "none" } }, anchor);
+    state.onlineVectorLayerIds.push(layer.id);
+  }
+  return true;
 }
 
 function combinedInstalledBounds() {
@@ -2678,12 +2701,18 @@ function osmCartoPackInViewport() {
     && packBoundsIntersectViewport(pack, viewport)) || null;
 }
 
+function syncCartoVisibility() {
+  // Slow first renders must not occupy the same-origin connections needed by online tiles.
+  if (state.map?.getLayer("local-osm-carto-raster")) {
+    const offline = !state.onlineMapEnabled || state.onlineMapStatus === "degraded";
+    state.map.setLayoutProperty("local-osm-carto-raster", "visibility", offline && osmCartoPackInViewport() ? "visible" : "none");
+  }
+}
+
 function syncLocalBaseMapForViewport(coordinate = null) {
   const status = localBaseMapStatus(coordinate);
   state.localBaseMapMode = status.mode;
-  if (state.map?.getLayer("local-osm-carto-raster")) {
-    state.map.setLayoutProperty("local-osm-carto-raster", "visibility", osmCartoPackInViewport() ? "visible" : "none");
-  }
+  syncCartoVisibility();
   syncMapSourceControl();
   return status;
 }
@@ -2992,6 +3021,11 @@ function setLiveLayersOpen(open) {
 
 function setOnlineMapStatus(status) {
   state.onlineMapStatus = status;
+  syncCartoVisibility();
+  if (status === "degraded") {
+    clearTimeout(state.onlineStatusTimer);
+    state.loadedOnlineSources.delete(state.map?.getSource(onlineProvider().sourceId));
+  }
   ["osm", "esri-imagery", "opentopomap"].forEach((provider) => {
     const layerId = onlineProvider(provider).layerId;
     if (!state.map?.getLayer(layerId)) return;
@@ -3022,6 +3056,10 @@ function watchOnlineMapConnection(provider = "osm") {
     setOnlineMapStatus("idle");
     return;
   }
+  if (provider === "openfreemap" && !ensureOnlineVectorLayers()) {
+    setOnlineMapStatus("degraded");
+    return;
+  }
   setOnlineMapStatus(provider === "openfreemap" ? "fallback-loading" : "loading");
   state.onlineStatusTimer = setTimeout(() => {
     if (!state.onlineMapEnabled) return;
@@ -3031,7 +3069,7 @@ function watchOnlineMapConnection(provider = "osm") {
 }
 
 function activateOnlineFallback() {
-  if (!state.map?.getSource("online-openfreemap")) {
+  if (!state.resourceCatalog?.onlineMaps?.openFreeMapVector?.url) {
     setOnlineMapStatus("degraded");
     return;
   }
@@ -3585,20 +3623,7 @@ function addOfflineReferenceLayers() {
   });
   const worldVectorLayerIds = addWorldVectorOverviewLayers(map, firstPackLayerId);
 
-  const onlineVectorStyle = createOnlineVectorStyle();
-  if (onlineVectorStyle) {
-    const sourceId = "online-openfreemap";
-    map.addSource(sourceId, onlineVectorStyle.style.sources[sourceId]);
-    state.onlineVectorLayerIds = [];
-    onlineVectorStyle.style.layers.filter((layer) => layer.source === sourceId).forEach((layer) => {
-      const onlineLayer = {
-        ...layer,
-        layout: { ...(layer.layout || {}), visibility: "none" }
-      };
-      map.addLayer(onlineLayer);
-      state.onlineVectorLayerIds.push(onlineLayer.id);
-    });
-  }
+  state.onlineVectorLayerIds = [];
 
   map.addSource("weather-snapshot", { type: "geojson", data: "/api/weather" });
   map.addLayer({
@@ -3661,16 +3686,11 @@ function addOfflineReferenceLayers() {
     if (map.getLayer("weather-point")) map.moveLayer(layerId, "weather-point");
   });
   if (map.getLayer("local-osm-carto-raster")) {
-    const onlineLayer = state.onlineVectorLayerIds.find((layerId) => map.getLayer(layerId))
-      || onlineRasterLayerIds[0];
-    map.moveLayer("local-osm-carto-raster", onlineLayer || "weather-point");
+    map.moveLayer("local-osm-carto-raster", onlineRasterLayerIds[0] || "weather-point");
   }
   const worldVectorBaseLayerIds = new Set(["world-vector-landcover", "world-vector-park", "world-vector-water"]);
   const worldVectorOverlayLayerIds = worldVectorLayerIds.filter((layerId) => !worldVectorBaseLayerIds.has(layerId));
-  const onlineLayerIds = new Set([
-    ...state.onlineVectorLayerIds.filter((layerId) => map.getLayer(layerId)),
-    ...onlineRasterLayerIds
-  ]);
+  const onlineLayerIds = new Set(onlineRasterLayerIds);
   const worldVectorOverlayAnchor = map.getStyle().layers.find((layer) => onlineLayerIds.has(layer.id))?.id
     || (map.getLayer("weather-point") ? "weather-point" : undefined);
   worldVectorOverlayLayerIds.forEach((layerId) => map.moveLayer(layerId, worldVectorOverlayAnchor));
@@ -5472,6 +5492,20 @@ function wireUi() {
   });
 }
 
+function onlineSourceReady(event) {
+  if (!state.onlineMapEnabled || state.onlineMapStatus === "degraded" || event.sourceId !== onlineProvider().sourceId) return false;
+  const source = state.map.getSource(event.sourceId);
+  if (!source) return false;
+  // Metadata and visibility events can report isSourceLoaded even when no tile succeeded.
+  if (event.tile?.state === "loaded") state.loadedOnlineSources.add(source);
+  return event.isSourceLoaded && state.loadedOnlineSources.has(source);
+}
+
+function mapRequest(url) {
+  // MapLibre vector workers cannot resolve relative TileJSON templates against the page.
+  return { url: url.startsWith("/api/map-tiles/") ? window.location.origin + url : url };
+}
+
 function wireMap() {
   const map = state.map;
   map.on("style.load", async () => {
@@ -5592,12 +5626,13 @@ function wireMap() {
     const failedProvider = onlineMapProviders.find((provider) => {
       const sourceId = onlineProvider(provider).sourceId;
       if (event?.sourceId === sourceId) return true;
-      if (provider === "osm") return message.includes("tile.openstreetmap.org");
-      if (provider === "openfreemap") return message.includes("tiles.openfreemap.org");
+      if (provider === "osm") return message.includes("tile.openstreetmap.org") || message.includes("/api/map-tiles/osm/");
+      if (provider === "openfreemap") return message.includes("tiles.openfreemap.org") || message.includes("/api/map-tiles/openfreemap/");
       if (provider === "esri-imagery") return message.includes("services.arcgisonline.com");
       return provider === "opentopomap" && message.includes("tile.opentopomap.org");
     }) || null;
     if (state.onlineMapEnabled && failedProvider === state.onlineMapProvider) {
+      state.loadedOnlineSources.delete(map.getSource(onlineProvider().sourceId));
       state.onlineTileErrors += 1;
       if (state.onlineTileErrors >= 3) {
         if (failedProvider === "osm") {
@@ -5613,8 +5648,7 @@ function wireMap() {
     }
   });
   map.on("sourcedata", (event) => {
-    const expectedSource = onlineProvider().sourceId;
-    if (event.sourceId !== expectedSource || !state.onlineMapEnabled || !event.isSourceLoaded) return;
+    if (!onlineSourceReady(event)) return;
     clearTimeout(state.onlineStatusTimer);
     state.onlineTileErrors = 0;
     setOnlineMapStatus(state.onlineMapProvider === "openfreemap" ? "fallback" : "ready");
@@ -5652,6 +5686,11 @@ async function init() {
     overviewManifestPromise
   ]);
   state.catalog = catalog;
+  if (packStatus?.onlineMapRelay) {
+    const maps = resourceCatalog.onlineMaps;
+    if (maps?.osmStandard) maps.osmStandard.tiles = ["/api/map-tiles/osm/{z}/{x}/{y}.png"];
+    if (maps?.openFreeMapVector) maps.openFreeMapVector.url = "/api/map-tiles/openfreemap/planet";
+  }
   state.resourceCatalog = mergeResourceCatalog(resourceCatalog, null);
   const overviewVectorFile = overviewManifest?.files?.find((file) => file.name === "world-overview.pmtiles");
   if (state.resourceCatalog.localMaps?.worldOverviewVector && overviewVectorFile?.sha256) {
@@ -5714,6 +5753,7 @@ async function init() {
 
   state.map = new maplibregl.Map({
     container: "map",
+    transformRequest: mapRequest,
     center: initialCenter,
     zoom: initialZoom,
     minZoom: state.catalog.limits.minZoom,

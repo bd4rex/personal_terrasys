@@ -84,6 +84,7 @@ services:
       OSM_CARTO_MANIFEST_PATH: /data/osm-carto/osm-carto.manifest.json
       OSM_CARTO_CACHE_ROOT: /data/osm-carto-cache
       OSM_CARTO_URL: http://osm-carto:80
+      TERRASYS_MAP_PROXY: ${TERRASYS_MAP_PROXY:-}
       MAINTENANCE_ROOT: /data/maintenance
       LIVE_LAYER_SETTINGS_PATH: /data/maintenance/live-layer-settings.json
       AIS_TRANSPORT: ${AIS_TRANSPORT:-tcp}

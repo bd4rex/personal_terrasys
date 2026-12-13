@@ -30,6 +30,19 @@ NOMINATIM_IMAGE=mediagis/nominatim@sha256:7923a8e67197fc6d4f4ecb7c0e8bbedffeddcf
 
 该文件被 Git 忽略。缺失时，`scripts/start-terrasys.ps1` 会创建 32 字节随机密码，并同步已有 `gis` 数据库角色密码。
 
+## 在线底图代理
+
+当浏览器无法稳定直连 OSM Standard 或 OpenFreeMap 时，在服务器的 `services/.env` 中填写 `TERRASYS_MAP_PROXY=http://proxy.example.org:7890`，把示例地址改成 API 容器可访问的 HTTP CONNECT 代理。仅支持无需登录的代理。留空时由浏览器直连。修改后从项目目录运行以下命令，再刷新地图。
+
+```sh
+docker compose -f services/docker-compose.yml up -d --build --no-deps api
+docker compose -f services/docker-compose.yml up -d --no-deps --force-recreate web
+```
+
+`/api/map-packs` 的 `onlineMapRelay` 为 `true` 时，浏览器通过本站 `/api/map-tiles/` 获取这两种底图。API 仅向指定图源建立 HTTPS 连接，保留来源站点并去掉页面坐标和查询参数。nginx 按上游缓存指令复用响应，容器内缓存上限为 128 MiB。地图只按当前视口请求，离线启动不会预取在线图源。代理不会改变天气、AIS、区域下载或其他在线底图的网络配置。代理不可用时仍保留本地底图。
+
+仅在可信内网或 VPN 中开放服务。按[OSM 瓦片使用政策](https://operations.osmfoundation.org/policies/tiles/)和 [OpenFreeMap 的使用说明](https://openfreemap.org/)保留署名，禁止用此接口批量抓取瓦片。用 [`-LiveMapProviders` 测试](../tests/README.zh-CN.md)验证实际访问和回退。
+
 ## Compose 服务
 
 | 服务 | 持久数据 | 宿主机暴露 |
