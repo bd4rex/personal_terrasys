@@ -48,7 +48,7 @@
 | `/live/air-quality` | Open-Meteo/CAMS 空气质量视口采样 | 15 分钟 |
 | `/live/floods` | Open-Meteo/GloFAS 河流流量视口采样 | 6 小时 |
 | `/live/aircraft` | ADSB.lol 当前飞机 | 5–8 秒 |
-| `/live/vessels` | 挪威沿岸开放 AIS 船舶 | TCP：按需接收 / 8 秒；HTTPS：共享 60 秒快照 |
+| `/live/vessels` | 挪威沿岸 AIS、可选的中国近海 AIS | TCP 按需接收，HTTPS 共享 60 秒快照 |
 | `/live/ocean-buoys` | NOAA NDBC 最新浮标观测 | 10 分钟 |
 | `/live/cyclones` | GDACS 热带气旋 | 5 分钟 |
 
@@ -75,7 +75,9 @@
 
 TCP 端口不可达时，在 `services/.env` 设置 `AIS_TRANSPORT=https`，再通过正常启动入口重建 API。该模式使用 Kystverket 官方 [Kystdatahuset 实时 GeoJSON API](https://kystdatahuset.kystverket.no/ws/swagger/index.html)，不需要注册或密钥。`AIS_TRANSPORT=tcp` 保留原接收器；`AIS_TCP_ENABLED` 只控制 TCP 接收器，管理页启停开关同时适用于两种方式。
 
-HTTPS 请求在所有视口和客户端间共享 60 秒缓存。适配器把按时间排列的轨迹末端转换为船位点，保留提供方 UTC 观测时间和署名，拒绝无效/空坐标及超过 20 分钟的观测，并在数量截断前按视口裁剪。管理页区分 HTTPS 快照与已连接的 TCP 流。API 启动及信源停用时都不会主动连接。这仍是挪威区域覆盖，不代表全球 AIS 服务。
+在个人非商业部署中设置 `AIS_TRANSPORT=https` 和 `AIS_CHINA_COAST=true` 后重建 API。“附加信息图层”中可选择珠江口、台湾海峡、长江口和挪威沿岸。管理页的 AIS 连接测试以珠江口为样本。中国近海使用 [Open Waters](https://openwaters.io/api/ais/) 的匿名快照，其他区域仍使用挪威官方快照。近海查询与东经 106–127 度、北纬 17–42 度的范围取交集，向外对齐到四分之一度以共享 60 秒缓存，超过 100 平方度时提示放大。仅显示 20 分钟内的有效船位，按 MMSI 去重。接收站覆盖不连续，空白不能说明没有船舶。
+
+按[来源条款](https://openwaters.io/ais/faq/license/)保留署名。志愿接收站船位可点击，AISHub 的船位只绘制成透明地图图像，计入 `properties.count`，不写入 `features` 和导出。未确认许可的来源、静态报文、渔具、浮标和基站均排除。不得用于导航或转发原始船位。使用[发布摘要](GITHUB_UPLOAD.zh-CN.md)记录脱敏采样结果。
 
 API 启动时不连接 AIS。地图请求或显式连接测试才启动接收器，并续期为刷新周期两倍的租期，下限 30 秒、上限 600 秒。没有后续请求时，租期结束即断开；管理页停用会停止接收并阻止新的上游请求。共享响应缓存清理过期项，并按 LRU 顺序最多保留 128 项。
 

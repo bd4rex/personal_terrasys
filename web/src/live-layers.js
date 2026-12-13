@@ -19,10 +19,17 @@ const SOURCE_ATTRIBUTION = {
   "air-quality": "Open-Meteo / CAMS",
   floods: "Open-Meteo / GloFAS",
   aircraft: "ADSB.lol (ODbL)",
-  vessels: "Norwegian Coastal Administration (NLOD)",
+  vessels: "",
   "ocean-buoys": "NOAA NDBC",
   cyclones: "GDACS"
 };
+
+const AIS_AREAS = [
+  { label: "珠江口", center: [114.05, 22.28], zoom: 10 },
+  { label: "台湾海峡", center: [120.25, 23.1], zoom: 8 },
+  { label: "长江口", center: [121.75, 30.95], zoom: 8 },
+  { label: "挪威沿岸", center: [10.2, 60.2], zoom: 6 }
+];
 
 function sourceId(id) {
   return `live-${id}-source`;
@@ -148,6 +155,7 @@ export class LiveLayersModule {
     this.renderIcons = options.renderIcons || (() => {});
     this.listElement = options.listElement;
     this.statusElement = options.statusElement;
+    this.aisCredits = options.aisCredits;
     this.visible = new Set();
     this.counts = new Map();
     this.statuses = new Map();
@@ -174,12 +182,16 @@ export class LiveLayersModule {
         ...(configured.get(definition.id) || {}),
         icon: definition.icon,
         color: definition.color,
-        description: definition.description
+        description: definition.id === "vessels" ? configured.get(definition.id)?.description || definition.description : definition.description
       }));
       for (const definition of this.definitions) {
         if (definition.enabled === false) {
           this.visible.delete(definition.id);
           this.cancelRequest(definition.id);
+          if (definition.id === "vessels") {
+            this.data.delete(definition.id);
+            this.syncVesselImage();
+          }
         }
       }
       if (!this.visible.size) this.stopTimer();
@@ -205,10 +217,54 @@ export class LiveLayersModule {
       if (!this.map.getLayer(layer)) this.map.addLayer(pointLayer(definition));
       this.map.setLayoutProperty(layer, "visibility", this.visible.has(definition.id) ? "visible" : "none");
     }
+    this.syncVesselImage();
+  }
+
+  syncVesselImage() {
+    const payload = this.visible.has("vessels") && this.data.get("vessels");
+    const properties = payload?.properties;
+    const image = properties?.displayImage;
+    const id = "live-vessels-display";
+    if (this.map.getSource(id) && this.vesselImage !== image) {
+      if (this.map.getLayer(id)) this.map.removeLayer(id);
+      this.map.removeSource(id);
+    }
+    if (!image) {
+      this.vesselImage = null;
+    } else if (this.map.getLayer("live-vessels") && !this.map.getSource(id) && this.pendingImage !== image) {
+      // Decode as an image. The site's connect-src does not allow fetching data URLs.
+      this.pendingImage = image;
+      this.vesselImage = image;
+      const bitmap = new Image();
+      bitmap.src = image.url;
+      bitmap.decode().then(() => {
+        if (this.vesselImage !== image || !this.map.getLayer("live-vessels")) return;
+        const canvas = document.createElement("canvas");
+        canvas.width = bitmap.naturalWidth;
+        canvas.height = bitmap.naturalHeight;
+        canvas.getContext("2d").drawImage(bitmap, 0, 0);
+        this.map.addSource(id, { type: "canvas", canvas, animate: false, coordinates: image.coordinates });
+        this.map.addLayer({ id, type: "raster", source: id, minzoom: 3, paint: { "raster-fade-duration": 0 } }, "live-vessels");
+      }).catch(() => {
+        if (this.vesselImage === image) this.showToast("船位图像加载失败，请刷新图层");
+      }).finally(() => {
+        if (this.pendingImage === image) this.pendingImage = null;
+      });
+    }
+    if (this.aisCredits) {
+      this.aisCredits.hidden = !properties?.count;
+      const credits = properties?.source === "open-waters"
+        ? ['<a href="https://openwaters.io/ais/faq/license/" target="_blank" rel="noreferrer">Open Waters AIS</a>',
+            image && '<a href="https://www.aishub.net/" target="_blank" rel="noreferrer">Data: AISHub contributors</a>',
+            payload.features?.length && '<a href="https://openwaters.io/ais/" target="_blank" rel="noreferrer">Open Waters AIS volunteer database</a> (<a href="https://opendatacommons.org/licenses/odbl/1-0/" target="_blank" rel="noreferrer">ODbL 1.0</a>)']
+        : ["Norwegian Coastal Administration (NLOD)"];
+      this.aisCredits.innerHTML = this.aisCredits.hidden ? "" : credits.filter(Boolean).join(" · ") + " · 仅供参考，勿用于导航";
+    }
   }
 
   renderList() {
     if (!this.listElement) return;
+    const coastal = this.definitions.find((item) => item.id === "vessels")?.chinaCoast;
     this.listElement.innerHTML = ["P0", "P1"].map((priority) => `
       <section class="live-layer-group" aria-label="${priority} 信息图层">
         <h2>${priority === "P0" ? "核心实时层 · P0" : "扩展参考层 · P1"}</h2>
@@ -216,13 +272,19 @@ export class LiveLayersModule {
           <label class="live-layer-option${item.enabled === false ? " disabled" : ""}" data-live-row="${item.id}">
             <input type="checkbox" data-live-layer="${item.id}" ${this.visible.has(item.id) ? "checked" : ""} ${item.enabled === false ? "disabled" : ""} />
             <span class="live-layer-icon" style="--live-layer-color:${item.color}"><i data-lucide="${item.icon}"></i></span>
-            <span class="live-layer-copy"><strong>${item.label}</strong><small>${item.description}</small></span>
+            <span class="live-layer-copy"><strong>${this.escapeHtml(item.label)}</strong><small>${this.escapeHtml(item.description)}</small></span>
             <span class="live-layer-count" data-live-count="${item.id}">${item.enabled === false ? "已停用" : "关闭"}</span>
           </label>`).join("")}
       </section>`).join("") + `
-      <button class="live-layer-coverage" type="button" data-live-action="ais-coverage">
-        <i data-lucide="locate-fixed"></i><span><strong>查看 AIS 开放覆盖区</strong><small>飞到挪威海域并开启船舶层</small></span>
-      </button>
+      <section class="live-layer-group">
+        <h2>查看 AIS 开放覆盖区</h2>
+        <div class="ais-areas">${AIS_AREAS.map((area, index) => !coastal && index !== 3 ? "" : `
+          <button class="live-layer-coverage" type="button" data-live-action="ais-coverage" data-area="${index}">
+            <i data-lucide="locate-fixed"></i><strong>${area.label}</strong>
+          </button>`).join("")}</div>
+        ${coastal ? '<p class="ais-hint">近海数据随接收站变化。只显示近 20 分钟船位，部分标记仅供查看。仅限个人非商业使用。</p>' : ""}
+        <p class="ais-hint" data-ais-message role="status"></p>
+      </section>
       <a class="live-layer-manager-link" href="/information-layers.html">
         <i data-lucide="settings-2"></i><span><strong>管理附加信息源</strong><small>启停、刷新频率、运行状态与信源目录</small></span><i data-lucide="chevron-right"></i>
       </a>`;
@@ -239,15 +301,17 @@ export class LiveLayersModule {
       if (input) this.setVisible(input.dataset.liveLayer, input.checked);
     });
     this.listElement.addEventListener("click", (event) => {
-      if (!event.target.closest('[data-live-action="ais-coverage"]')) return;
+      const button = event.target.closest('[data-live-action="ais-coverage"]');
+      if (!button) return;
       const vessels = this.definitions.find((item) => item.id === "vessels");
       if (vessels?.enabled === false) {
         this.showToast("AIS 船舶已在信息源管理中停用");
         return;
       }
-      this.map.flyTo({ center: [10.2, 60.2], zoom: 6, essential: true });
+      const area = AIS_AREAS[Number(button.dataset.area)];
+      this.map.jumpTo({ center: area.center, zoom: area.zoom });
       this.setVisible("vessels", true);
-      this.showToast("已前往挪威 AIS 开放覆盖区");
+      this.showToast(`已前往${area.label}并开启 AIS`);
     });
   }
 
@@ -261,7 +325,14 @@ export class LiveLayersModule {
       return;
     }
     if (visible) this.visible.add(id); else this.visible.delete(id);
-    if (!visible) this.cancelRequest(id);
+    if (!visible) {
+      this.cancelRequest(id);
+      if (id === "vessels") {
+        this.data.delete(id);
+        this.map.getSource(sourceId(id))?.setData(EMPTY_COLLECTION);
+        this.syncVesselImage();
+      }
+    }
     this.ensureLayers();
     if (this.map.getLayer(layerId(id))) this.map.setLayoutProperty(layerId(id), "visibility", visible ? "visible" : "none");
     const input = this.listElement?.querySelector(`[data-live-layer="${id}"]`);
@@ -333,8 +404,9 @@ export class LiveLayersModule {
       }
       this.data.set(id, payload);
       this.ensureLayers();
-      this.map.getSource(sourceId(id))?.setData(payload);
-      this.counts.set(id, payload.features?.length || 0);
+      this.map.getSource(sourceId(id))?.setData(id === "vessels" ? { type: "FeatureCollection", features: payload.features } : payload);
+      if (id === "vessels") this.syncVesselImage();
+      this.counts.set(id, payload.properties?.count ?? payload.features?.length ?? 0);
       this.statuses.set(id, payload.properties?.status || "ok");
       this.lastFetch.set(id, Date.now());
     } catch (error) {
@@ -342,6 +414,7 @@ export class LiveLayersModule {
       this.statuses.set(id, "unavailable");
       this.counts.set(id, 0);
       this.data.delete(id);
+      if (id === "vessels") this.syncVesselImage();
       this.map.getSource(sourceId(id))?.setData(EMPTY_COLLECTION);
       console.warn(`Live layer ${id} failed`, error);
     } finally {
@@ -371,8 +444,15 @@ export class LiveLayersModule {
     const status = this.statuses.get(id);
     const definition = this.definitions.find((item) => item.id === id);
     row.classList.toggle("active", visible);
+    if (id === "vessels") {
+      const message = this.listElement.querySelector("[data-ais-message]");
+      const meta = this.data.get(id)?.properties;
+      if (message) message.textContent = !visible || status === "loading" ? "" : status === "unavailable" ? "AIS 服务暂不可用"
+        : meta?.message || (meta?.lastMessageAt ? `最近船位 ${readableTime(meta.lastMessageAt)}（本地时间）` : "");
+    }
     row.classList.toggle("unavailable", status === "unavailable");
     countElement.textContent = definition?.enabled === false ? "已停用" : !visible ? "关闭" : status === "loading" ? "更新中" : status === "connecting" ? "连接中" : status === "unavailable" ? "暂不可用" : `${this.counts.get(id) || 0} 个`;
+    if (visible && status === "zoom-in") countElement.textContent = "请放大";
   }
 
   updateStatus() {

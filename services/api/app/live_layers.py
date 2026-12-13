@@ -9,10 +9,13 @@ from collections import OrderedDict
 from concurrent.futures import Future
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from time import monotonic
+from time import monotonic, sleep
 from typing import Any, Callable
-from urllib.parse import urlencode
-from urllib.request import Request, urlopen
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode, urlsplit
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener, urlopen
+
+from app import coastal_ais
 
 
 USER_AGENT = "TerraSys/1.1 (+local personal GIS)"
@@ -34,7 +37,7 @@ LIVE_LAYER_CATALOG: tuple[dict[str, Any], ...] = (
 KEYED_SOURCE_CANDIDATES: tuple[dict[str, Any], ...] = (
     {"id": "nasa-firms", "label": "NASA FIRMS", "layer": "卫星活跃火点", "status": "candidate", "authentication": "免费 MAP_KEY", "callLimit": "5,000 transactions / 10 分钟", "sourceUrl": "https://firms.modaps.eosdis.nasa.gov/api/map_key/", "recommendation": "优先考虑"},
     {"id": "openaq", "label": "OpenAQ v3", "layer": "地面空气质量实测", "status": "candidate", "authentication": "免费 API key", "callLimit": "60 次/分钟；2,000 次/小时", "sourceUrl": "https://docs.openaq.org/using-the-api/rate-limits", "recommendation": "可选增强"},
-    {"id": "aisstream", "label": "AISStream.io", "layer": "全球实时 AIS", "status": "candidate", "authentication": "登录生成 API key", "callLimit": "未公布日额度；订阅更新 1 次/秒", "sourceUrl": "https://aisstream.io/documentation", "recommendation": "全球 AIS 首选候选"},
+    {"id": "aisstream", "label": "AISStream.io", "layer": "全球实时 AIS", "status": "candidate", "authentication": "暂停生成新密钥", "callLimit": "计划于 2026-12-31 UTC 停服", "sourceUrl": "https://aisstream.io/documentation", "recommendation": "不再推荐新接入"},
     {"id": "global-fishing-watch", "label": "Global Fishing Watch", "layer": "渔业行为与船舶事件", "status": "candidate", "authentication": "账号与 Bearer token", "callLimit": "通常每用户 1 个并发报告", "sourceUrl": "https://globalfishingwatch.org/our-apis/documentation", "recommendation": "专题分析时接入"},
     {"id": "barentswatch", "label": "BarentsWatch AIS API", "layer": "挪威 AIS 详情与历史", "status": "candidate", "authentication": "OAuth client ID/secret", "callLimit": "无固定数字；批量下载单线程", "sourceUrl": "https://developer.barentswatch.no/docs/AIS/live-ais-api/", "recommendation": "需要历史轨迹时接入"},
 )
@@ -92,6 +95,33 @@ def text_request(url: str, timeout: float = 15.0) -> str:
     request = Request(url, headers={"Accept": "text/plain", "User-Agent": USER_AGENT})
     with urlopen(request, timeout=timeout) as response:
         return response.read().decode("utf-8", errors="replace")
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def ais_request(url: str, proxy: str, timeout: int) -> Any:
+    if not proxy:
+        return json_request(url, timeout=timeout)
+    try:
+        address = urlsplit(proxy)
+        if (address.scheme != "http" or not address.hostname or not address.port or address.username is not None
+                or address.path not in ("", "/") or address.query or address.fragment):
+            raise ValueError
+    except ValueError:
+        raise ValueError("Invalid TERRASYS_AIS_PROXY configuration") from None
+    request = Request(url, headers={"Accept": "application/json, application/geo+json", "User-Agent": USER_AGENT})
+    try:
+        client = build_opener(ProxyHandler({"https": proxy}), _NoRedirect())
+        with client.open(request, timeout=min(timeout, 12)) as response:
+            return json.load(response)
+    except HTTPError:
+        raise
+    except (URLError, TimeoutError, ConnectionError):
+        # Retry a connection failure once. Never bypass an upstream quota or status code.
+        return json_request(url, timeout=timeout)
 
 
 class TtlCache:
@@ -464,6 +494,11 @@ class LiveLayerService:
         self.ais_transport = os.environ.get("AIS_TRANSPORT", "tcp").strip().lower()
         if self.ais_transport not in {"tcp", "https"}:
             raise ValueError("AIS_TRANSPORT must be tcp or https")
+        self.ais_proxy = os.environ.get("TERRASYS_AIS_PROXY", "").strip()
+        self.china_coast = self.ais_transport == "https" and os.environ.get("AIS_CHINA_COAST", "").lower() in {"1", "true", "yes", "on"}
+        self._coast_cache = TtlCache(max_entries=12)
+        self._coast_lock = threading.Lock()
+        self._coast_retry_after = 0.0
         self._ais_https_snapshot: dict[str, Any] = {}
         self._metrics: dict[str, dict[str, Any]] = {
             item["id"]: {
@@ -526,8 +561,15 @@ class LiveLayerService:
                     "sourceUrl": AIS_HTTPS_DOCS,
                     "refreshSeconds": 60,
                     "minRefreshSeconds": 60,
-                    "dataLatency": "最近 10 分钟船位；共享缓存 60 秒",
+                    "dataLatency": "最近 20 分钟船位，共享缓存 60 秒",
                 })
+                if self.china_coast:
+                    item.update({
+                        "chinaCoast": True, "description": "中国近海及挪威 · 按视口加载",
+                        "source": "Open Waters AIS / Kystverket HTTPS", "sourceUrl": coastal_ais.LICENSE,
+                        "coverage": "中国近海部分海域及挪威沿岸，随接收站变化",
+                        "license": "个人非商业地图展示 · 分源署名",
+                    })
             override = overrides.get(item["id"], {}) if isinstance(overrides, dict) else {}
             default_refresh = int(item["refreshSeconds"])
             refresh_seconds = integer(override.get("refreshSeconds")) if isinstance(override, dict) else None
@@ -579,9 +621,13 @@ class LiveLayerService:
             if self.ais_transport == "tcp":
                 self.ais.start(lease_seconds=max(30, min(600, (refresh or 8) * 2)))
         if self.ais_transport == "https":
+            coastal = coastal_ais.intersect(bounds) if self.china_coast else None
+            if coastal:
+                return self._coastal_vessels(coastal, limit)
             positions, fetched_at = self.cache.get("ais-norway-https", 60, self._load_https_vessels)
             with self._metrics_lock:
                 self._ais_https_snapshot = {
+                    "url": AIS_HTTPS_URL, "provider": "Kystdatahuset",
                     "fetchedAt": fetched_at,
                     "receivedCount": len(positions),
                     "lastMessageAt": positions[0]["properties"]["observedAt"] if positions else None,
@@ -594,8 +640,62 @@ class LiveLayerService:
             )
         return self.ais.features(bounds, limit)
 
+    def _load_coast(self, url: str) -> list[dict]:
+        with self._coast_lock:
+            delay = self._coast_retry_after - monotonic()
+            if delay > 0.56:
+                raise RuntimeError("Open Waters 请求过快，请稍后重试")
+            if delay > 0:
+                sleep(delay)
+            self._coast_retry_after = monotonic() + 0.55
+        try:
+            payload = ais_request(url, self.ais_proxy, timeout=12)
+        except HTTPError as exc:
+            if exc.code == 429:
+                with self._coast_lock:
+                    self._coast_retry_after = monotonic() + max(60, integer((exc.headers or {}).get("Retry-After")) or 60)
+            raise
+        # Validate at reception, before caching. A rejected future report must never appear on a cache hit.
+        return coastal_ais.positions(payload, coastal_ais.COAST, utc_now())
+
+    def _coastal_vessels(self, bounds: tuple[float, float, float, float], limit: int) -> dict[str, Any]:
+        url = coastal_ais.snapshot_url(bounds)
+        if not url:
+            with self._metrics_lock:
+                self._ais_https_snapshot = {"provider": "Open Waters AIS", "url": coastal_ais.ENDPOINT}
+            return feature_collection([], source="open-waters", status="zoom-in", message="请放大中国近海地图后查看 AIS")
+        snapshot, fetched_at = self._coast_cache.get(url, 60, lambda: self._load_coast(url))
+        oldest = utc_now() - timedelta(minutes=20)
+        ships = [p for p in snapshot if p["seen"] >= oldest and point_in_bounds(p["lon"], p["lat"], bounds)]
+        features, display = [], []
+        for ship in ships[:limit]:
+            if ship["source"].partition(":")[0] == "aishub":
+                display.append(ship)
+                continue
+            mmsi = ship["mmsi"]
+            features.append(normalized_feature(
+                identifier=f"ais-{mmsi}", longitude=ship["lon"], latitude=ship["lat"],
+                kind="vessel", title=clean_text(ship["name"]) or f"MMSI {mmsi}", subtitle=f"MMSI {mmsi}",
+                observed_at=iso_utc(ship["seen"]), source_label="Open Waters AIS volunteer database",
+                source_url=coastal_ais.LICENSE, license_label="ODbL 1.0", detail="近海接收站观测，仅供参考。",
+                properties={"mmsi": mmsi, "source": ship["source"], "course": ship["course"], "speedKnots": ship["speed"]},
+            ))
+        metadata = {"displayImage": coastal_ais.display_image(display, bounds)} if display else {}
+        count = len(features) + len(display)
+        latest = iso_utc(ships[0]["seen"]) if ships else None
+        with self._metrics_lock:
+            self._ais_https_snapshot = {
+                "provider": "Open Waters AIS", "url": coastal_ais.ENDPOINT, "fetchedAt": fetched_at,
+                "lastMessageAt": latest, "receivedCount": count,
+            }
+        return feature_collection(
+            features, source="open-waters", transport="https", coverage="中国近海部分海域", fetched_at=fetched_at,
+            count=count, displayOnlyCount=len(display), availablePositions=len(ships), lastMessageAt=latest,
+            cacheSeconds=60, message=None if ships else "当前视口近 20 分钟暂无可显示船位", **metadata,
+        )
+
     def _load_https_vessels(self) -> list[dict[str, Any]]:
-        payload = json_request(AIS_HTTPS_URL, timeout=30)
+        payload = ais_request(AIS_HTTPS_URL, self.ais_proxy, timeout=30)
         if not isinstance(payload, dict) or payload.get("type") != "FeatureCollection" or not isinstance(payload.get("features"), list):
             raise ValueError("AIS HTTPS source returned an invalid feature collection")
         now = utc_now()
@@ -661,7 +761,7 @@ class LiveLayerService:
                 if (utc_now() - fetched).total_seconds() > 120:
                     vessel["status"] = "idle"
             vessel["stream"] = {
-                "transport": "https", "url": AIS_HTTPS_URL, "enabled": vessel_enabled,
+                "transport": "https", "url": AIS_HTTPS_URL, "enabled": vessel_enabled, "chinaCoast": self.china_coast,
                 "connected": False, "lastError": vessel["lastError"], **https_snapshot,
             }
         else:
@@ -701,17 +801,21 @@ class LiveLayerService:
         properties = result.get("properties", {}) if isinstance(result, dict) else {}
         reported_status = properties.get("status")
         status = reported_status if reported_status in {"unavailable", "connecting", "disabled"} else "ready"
+        if reported_status == "zoom-in":
+            status = "idle"
         metric = {
             "id": layer_id,
             "status": status,
             "lastCheckedAt": checked_at,
             "lastSuccessAt": checked_at if status == "ready" else None,
             "lastError": (error or properties.get("message")) if status in {"unavailable", "connecting"} else None,
-            "objectCount": len(result.get("features", [])) if isinstance(result, dict) else 0,
+            "objectCount": properties.get("count", len(result.get("features", []))) if isinstance(result, dict) else 0,
             "latencyMs": round((monotonic() - started) * 1000),
         }
         with self._metrics_lock:
             previous = self._metrics.get(layer_id, {})
+            if layer_id == "vessels" and status in {"disabled", "unavailable"}:
+                self._ais_https_snapshot = {}
             if metric["lastSuccessAt"] is None:
                 metric["lastSuccessAt"] = previous.get("lastSuccessAt")
             self._metrics[layer_id] = metric

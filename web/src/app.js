@@ -1,5 +1,5 @@
 import { escapeHtml, formatBytes, formatDate, formatEstimateRange } from "./format.js";
-import { createLiveLayersModule } from "./live-layers.js";
+import { createLiveLayersModule } from "./live-layers.js?v=20261213-3";
 
 const legacyStorageKeys = [
   "online-provider", "theme", "map-style-schema", "online-map", "poi-density",
@@ -5780,6 +5780,7 @@ async function init() {
     renderIcons: icons,
     listElement: elements.liveLayersList,
     statusElement: elements.liveLayersStatus,
+    aisCredits: document.getElementById("aisCredits"),
     onStateChange: () => {
       state.legendSignature = "";
       syncMapShortcuts();

@@ -41,6 +41,10 @@ When `/api/map-packs` reports `onlineMapRelay` as `true`, the browser loads both
 
 Restrict access to a trusted LAN or VPN. Keep attribution visible and avoid bulk downloads under the [OSM tile policy](https://operations.osmfoundation.org/policies/tiles/) and [OpenFreeMap usage guidance](https://openfreemap.org/). Run the [`-LiveMapProviders` test](../tests/README.md) to verify real tiles and fallback.
 
+## Weather and AIS
+
+In `services/.env`, set `TERRASYS_WEATHER_PROXY` for the host weather job and `TERRASYS_AIS_PROXY` for HTTPS AIS. Each takes an HTTP CONNECT proxy in `http://host:port` format without credentials. They are independent of the basemap proxy. A connection failure triggers one direct retry. An HTTP rejection does not. Weather reads the settings on each refresh and keeps the previous snapshot if a batch is incomplete. For personal coastal coverage enable `AIS_TRANSPORT=https` and `AIS_CHINA_COAST=true`, then recreate the API and web services as above. See [AIS coverage and source terms](ADDITIONAL_INFORMATION_LAYERS.md).
+
 ## Compose services
 
 The Compose project lives in `services/docker-compose.yml`.

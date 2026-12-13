@@ -218,7 +218,7 @@ function renderRail() {
     <div><span>数据方式</span><strong>${https ? "HTTPS 快照 · 60 秒缓存" : "TCP 实时流"}</strong></div>
     <div><span>${https ? "快照船位" : "累计报文"}</span><strong>${formatCount(stream.receivedCount)}</strong></div>
     <div><span>最近船位</span><strong title="${escapeHtml(formatTime(stream.lastMessageAt))}">${escapeHtml(formatTime(stream.lastMessageAt, "等待数据"))}</strong></div>
-    <div><span>开放端点</span><strong title="${escapeHtml(endpoint)}">${escapeHtml(https ? "Kystdatahuset 官方接口" : endpoint)}</strong></div>`;
+    <div><span>开放端点</span><strong title="${escapeHtml(endpoint)}">${escapeHtml(https ? stream.provider || (stream.chinaCoast ? "按视口选择" : "Kystdatahuset 官方接口") : endpoint)}</strong></div>`;
   $("#testCount").textContent = `${state.testEvents.length} 项`;
   $("#testEvents").innerHTML = state.testEvents.length ? state.testEvents.slice(0, 10).map((event) => `
     <div class="test-event"><i class="${escapeHtml(event.status)}"></i><span><strong>${escapeHtml(event.label)}</strong><small>${escapeHtml(event.detail)}</small></span><time>${escapeHtml(new Date(event.checkedAt).toLocaleTimeString("zh-CN", { hour12: false }))}</time></div>`).join("") : '<div class="event-empty">尚未在本页面发起连接测试</div>';
@@ -314,13 +314,14 @@ async function testSource(id) {
   const started = performance.now();
   let result;
   try {
-    const payload = await api(`/live/${encodeURIComponent(id)}?${TEST_QUERIES[id]}`);
+    const query = id === "vessels" && source.chinaCoast ? "west=113&south=21.5&east=115&north=23&limit=2000" : TEST_QUERIES[id];
+    const payload = await api(`/live/${encodeURIComponent(id)}?${query}`);
     const latencyMs = Math.round(performance.now() - started);
     const reportedStatus = payload.properties?.status;
     const status = ["unavailable", "connecting", "disabled"].includes(reportedStatus) ? reportedStatus : "ready";
     result = {
       status,
-      count: payload.features?.length || 0,
+      count: payload.properties?.count ?? payload.features?.length ?? 0,
       latencyMs,
       checkedAt: new Date().toISOString(),
       message: payload.properties?.message || (status === "disabled" ? "信源已停用" : status === "connecting" ? "仍在连接，尚未就绪" : "")

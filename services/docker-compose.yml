@@ -88,6 +88,8 @@ services:
       MAINTENANCE_ROOT: /data/maintenance
       LIVE_LAYER_SETTINGS_PATH: /data/maintenance/live-layer-settings.json
       AIS_TRANSPORT: ${AIS_TRANSPORT:-tcp}
+      AIS_CHINA_COAST: ${AIS_CHINA_COAST:-false}
+      TERRASYS_AIS_PROXY: ${TERRASYS_AIS_PROXY:-}
       AIS_TCP_ENABLED: ${AIS_TCP_ENABLED:-true}
       AIS_TCP_HOST: ${AIS_TCP_HOST:-153.44.253.27}
       AIS_TCP_PORT: ${AIS_TCP_PORT:-5631}

@@ -1435,11 +1435,13 @@ def live_aircraft(
 
 @app.get("/live/vessels")
 def live_vessels(
+    response: Response,
     west: float = Query(ge=-180, le=180), south: float = Query(ge=-90, le=90),
     east: float = Query(ge=-180, le=180), north: float = Query(ge=-90, le=90),
     limit: int = Query(default=5000, ge=1, le=10000),
 ) -> dict[str, Any]:
     bounds = live_bounds(west, south, east, north)
+    response.headers["Cache-Control"] = "private, no-store"
     return live_layers.safe("vessels", lambda: live_layers.vessels(bounds, limit))
 
 
