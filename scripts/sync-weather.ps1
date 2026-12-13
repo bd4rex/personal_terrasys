@@ -8,6 +8,26 @@ $runtime = Join-Path $root "runtime\weather-locations"
 $packStatePath = Join-Path $root "data\maintenance\map-pack-state.json"
 $image = "terrasys-osmium:1"
 $utf8NoBom = New-Object Text.UTF8Encoding($false)
+$weatherProxy = $env:TERRASYS_WEATHER_PROXY
+$envPath = Join-Path $root 'services/.env'
+if (-not $weatherProxy -and (Test-Path -LiteralPath $envPath -PathType Leaf)) {
+  foreach ($line in Get-Content -LiteralPath $envPath -Encoding UTF8) {
+    if ($line -match '^\s*TERRASYS_WEATHER_PROXY\s*=(.*)$') {
+      $weatherProxy = $matches[1].Trim().Trim('"', "'")
+    }
+  }
+}
+$requestOptions = @{ TimeoutSec = 60; MaximumRedirection = 0 }
+$directRetries = 0
+if ($weatherProxy) {
+  $proxyUri = $null
+  if (-not [Uri]::TryCreate($weatherProxy, [UriKind]::Absolute, [ref]$proxyUri) -or
+      $proxyUri.Scheme -ne 'http' -or -not $proxyUri.Host -or $proxyUri.Port -lt 1 -or
+      $proxyUri.UserInfo -or $proxyUri.Query -or $proxyUri.Fragment -or $proxyUri.AbsolutePath -ne '/') {
+    throw 'TERRASYS_WEATHER_PROXY requires an HTTP proxy without credentials.'
+  }
+  $requestOptions.Proxy = $proxyUri
+}
 
 function Assert-NativeSuccess([string]$Operation) {
   if ($LASTEXITCODE -ne 0) { throw "$Operation failed with exit code $LASTEXITCODE." }
@@ -111,8 +131,26 @@ for ($offset = 0; $offset -lt $locations.Count; $offset += 10) {
   $longitudes = (($batch | ForEach-Object { ([double]$_.longitude).ToString([Globalization.CultureInfo]::InvariantCulture) }) -join ',')
   $url = "https://api.open-meteo.com/v1/forecast?latitude=$latitudes&longitude=$longitudes&current=temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,precipitation,wind_speed_10m,wind_direction_10m&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_sum,wind_speed_10m_max&timezone=Asia%2FShanghai&forecast_days=7"
   [void]$sourceUrls.Add($url)
-  $rawResponse = Invoke-RestMethod -Uri $url -TimeoutSec 60
-  foreach ($response in @($rawResponse)) { [void]$responses.Add($response) }
+  try {
+    $rawResponse = Invoke-RestMethod -Uri $url @requestOptions
+  } catch {
+    if (-not $weatherProxy -or $_.Exception.Response) { throw }
+    Write-Warning 'Weather proxy connection failed. Retrying this batch directly.'
+    $directRetries += 1
+    $rawResponse = Invoke-RestMethod -Uri $url -TimeoutSec 60 -MaximumRedirection 0
+  }
+  if (@($rawResponse).Count -ne $batch.Count) { throw 'Open-Meteo returned an incomplete location batch.' }
+  foreach ($response in @($rawResponse)) {
+    if (-not $response.current.time -or $null -eq $response.current.temperature_2m) {
+      throw 'Open-Meteo returned incomplete current conditions.'
+    }
+    foreach ($field in @('time','weather_code','temperature_2m_max','temperature_2m_min','precipitation_sum','wind_speed_10m_max')) {
+      if (@($response.daily.$field).Count -ne 7 -or $response.daily.$field -contains $null) {
+        throw "Open-Meteo returned incomplete daily $field."
+      }
+    }
+    [void]$responses.Add($response)
+  }
 }
 if ($responses.Count -ne $locations.Count) { throw "Open-Meteo returned $($responses.Count) locations; expected $($locations.Count)." }
 
@@ -164,6 +202,8 @@ $manifest = [ordered]@{
   inputs = $installedInputs
   sourceUrls = @($sourceUrls)
   locations = $locations.Count
+  proxyConfigured = [bool]$weatherProxy
+  directRetries = $directRetries
   bytes = (Get-Item -LiteralPath $target).Length
   sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $target).Hash.ToLowerInvariant()
   license = "CC BY 4.0"

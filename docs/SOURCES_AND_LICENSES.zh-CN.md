@@ -95,7 +95,7 @@
 
 来源：`https://open-meteo.com/`
 
-提供江苏/安徽城市集合的七天天气快照，以及按当前视口抽样的空气质量（CAMS）和河流流量（GloFAS）参考。按 CC BY 4.0/Copernicus 相关条款署名；个人非商业运行使用 Open-Meteo 免费 API。天气快照来源与校验位于 `products/weather/weather.manifest.json`。
+提供已启用地图包中的城市的七天天气快照，以及按当前视口抽样的空气质量（CAMS）和河流流量（GloFAS）参考。按 CC BY 4.0/Copernicus 相关条款署名；个人非商业运行使用 Open-Meteo 免费 API。天气快照来源与校验位于 `products/weather/weather.manifest.json`。
 
 ## 无密钥附加信息图层
 
@@ -106,6 +106,7 @@
 - [GDACS API](https://www.gdacs.org/gdacsapi/)：洪水、火山、干旱、山火与热带气旋通报；保留 GDACS 署名和原报告链接，不能替代当地正式预警。
 - [ADSB.lol](https://www.adsb.lol/)：众包 ADS-B 飞机位置，数据按 ODbL 署名；覆盖不完整，不用于航空安全决策。
 - [Norwegian Coastal Administration open AIS](https://www.kystverket.no/en/sea-transport-and-ports/ais/access-to-ais-data/)：挪威区域 AIS TCP 流与官方 [Kystdatahuset HTTPS 快照](https://kystdatahuset.kystverket.no/ws/swagger/index.html)，按 NLOD 署名并受船型/尺寸与地理公开范围限制；不用于航行安全决策。
+- [Open Waters AIS](https://openwaters.io/api/ais/) 支持个人非商业匿名访问。[志愿接收站数据库](https://openwaters.io/ais/faq/license/)按 ODbL 1.0 署名。[AISHub contributors](https://www.aishub.net/terms) 仅供地图署名显示，禁止转发原始船位。
 - [NOAA NDBC](https://www.ndbc.noaa.gov/)：海洋浮标与沿岸站最新观测；美国政府公共数据。
 
 需要账号或密钥、尚未接入的候选源及官方调用限制见 [需要密钥的数据源决策目录](KEYED_DATA_SOURCES.zh-CN.md)。

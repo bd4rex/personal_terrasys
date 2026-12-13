@@ -27,7 +27,7 @@ Every adapter returns a GeoJSON `FeatureCollection`. Collection metadata include
 | `/live/air-quality` | Open-Meteo/CAMS viewport samples | 15 minutes |
 | `/live/floods` | Open-Meteo/GloFAS discharge samples | 6 hours |
 | `/live/aircraft` | ADSB.lol aircraft | 5–8 seconds |
-| `/live/vessels` | Norwegian Coastal Administration open AIS | TCP: on-demand / 8 seconds; HTTPS: shared 60-second snapshot |
+| `/live/vessels` | Norwegian open AIS and optional China coast AIS | On-demand TCP or 60-second HTTPS snapshots |
 | `/live/ocean-buoys` | NOAA NDBC latest observations | 10 minutes |
 | `/live/cyclones` | GDACS tropical cyclones | 5 minutes |
 
@@ -47,7 +47,9 @@ The default no-registration stream is `153.44.253.27:5631`. The same receiver ca
 
 When that TCP port is unreachable, set `AIS_TRANSPORT=https` in `services/.env` and recreate the API through the normal start command. This selects Kystverket's official [Kystdatahuset realtime GeoJSON API](https://kystdatahuset.kystverket.no/ws/swagger/index.html), without registration or keys. `AIS_TRANSPORT=tcp` retains the original receiver. `AIS_TCP_ENABLED` controls only the TCP receiver; the management-console enable switch controls both transports.
 
-HTTPS requests share one 60-second cache across viewports and clients. The adapter converts each chronological track's final coordinate to a vessel point, preserves the provider's UTC observation time and attribution, rejects invalid/empty geometry and observations older than 20 minutes, and applies viewport bounds before the result limit. The console shows HTTPS snapshots separately from a connected TCP stream. Neither API startup nor a disabled source opens a connection. This remains regional Norway coverage, not a global AIS service.
+For a personal non-commercial deployment, set `AIS_TRANSPORT=https` and `AIS_CHINA_COAST=true`, then rebuild the API. The overlay offers shortcuts for the Pearl River estuary, Taiwan Strait, Yangtze estuary and Norway. The console tests the Pearl River estuary. The server uses anonymous [Open Waters](https://openwaters.io/api/ais/) snapshots for the China coast and the official Norwegian snapshot elsewhere. It clips coastal queries to 106–127° E and 17–42° N, rounds out to quarter degrees for a shared 60-second cache and asks the user to zoom in above 100 square degrees. Reports expire after 20 minutes and are deduplicated by MMSI. Coverage varies by receiver. A blank area does not establish that no vessels are present.
+
+The map preserves [source credits](https://openwaters.io/ais/faq/license/). Volunteer reports are clickable. AISHub reports contribute to `properties.count` and a transparent map image only. They are excluded from `features` and exports. The adapter omits unconfirmed sources, static messages, gear, buoys and base stations. Do not navigate with this data or redistribute raw positions. Publish only the [aggregate release summary](GITHUB_UPLOAD.md).
 
 API startup does not connect to AIS. A map request or explicit connection test starts the receiver and renews a lease of twice the configured refresh interval, bounded to 30–600 seconds. With no further requests, the receiver disconnects when that lease expires. Disabling the source in the console stops the receiver and blocks new upstream requests. The shared response cache evicts expired entries and keeps at most 128 entries using LRU order.
 

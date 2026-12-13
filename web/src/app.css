@@ -320,6 +320,15 @@ body.map-night #map canvas { filter: brightness(0.58) saturate(0.72) contrast(1.
 .live-layer-coverage > span { display: grid; gap: 2px; }
 .live-layer-coverage strong { font-size: 10px; }
 .live-layer-coverage small { color: var(--muted); font-size: 9px; }
+.ais-areas { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 5px; }
+.ais-areas .live-layer-coverage { min-height: 36px; grid-template-columns: 17px 1fr; font-size: 11px; }
+.ais-hint { margin: 0; font-size: 10px; color: var(--muted); line-height: 1.5; }
+.ais-credits {
+  position: absolute; right: 14px; bottom: 2px; z-index: 2;
+  max-width: min(660px, calc(100% - 120px)); background: rgba(255,255,255,.95);
+  padding: 3px 7px; border-radius: 4px; color: var(--ink); font: 10px/1.25 sans-serif;
+}
+.ais-credits a { color: #076477; }
 .live-layer-manager-link {
   display: grid;
   grid-template-columns: 28px minmax(0, 1fr) 16px;

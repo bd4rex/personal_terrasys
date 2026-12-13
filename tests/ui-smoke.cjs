@@ -83,7 +83,9 @@ fs.mkdirSync(outputDir, { recursive: true });
   await page.route("**/api/live/**", async (route) => {
     const url = new URL(route.request().url());
     if (url.pathname.endsWith("/catalog")) {
-      return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ schemaVersion: 1, keyPolicy: "no-key-only", layers: [] }) });
+      return route.fulfill({ status: 200, json: { schemaVersion: 2, keyPolicy: "no-key-only", layers: [
+        { id: "vessels", chinaCoast: true, description: "中国近海及挪威 · 按视口加载", refreshSeconds: 60 }
+      ] } });
     }
     const id = url.pathname.split("/").pop();
     const labels = {
@@ -99,7 +101,13 @@ fs.mkdirSync(outputDir, { recursive: true });
           type: "Feature", id: `${id}-fixture`, geometry: { type: "Point", coordinates: [118.89574, 32.05272] },
           properties: { kind: id, title: labels[id] || id, subtitle: "UI 测试对象", observedAt: "2026-08-10T04:00:00Z", sourceLabel: "UI fixture", sourceUrl: "https://example.com/source", license: "Test license", magnitude: 4.2, track: 90, course: 90 }
         }],
-        properties: { source: "ui-fixture", status: "ok", count: 1 }
+        properties: id === "vessels" ? {
+          source: "open-waters", status: "ok", count: 2, displayOnlyCount: 1,
+          displayImage: {
+            url: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+            coordinates: [[113, 23], [115, 23], [115, 21], [113, 21]]
+          }
+        } : { source: "ui-fixture", status: "ok", count: 1 }
       })
     });
   });
@@ -402,6 +410,16 @@ fs.mkdirSync(outputDir, { recursive: true });
   if (await informationManagerLink.count() !== 1 || !(await informationManagerLink.innerText()).includes("管理附加信息源")) {
     throw new Error("The additional-information popover does not link to its standalone management console.");
   }
+  await page.locator('[data-live-layer="vessels"]').check();
+  await page.waitForFunction(() => document.querySelector('[data-live-count="vessels"]')?.textContent === "2 个"
+    && window.__terrasysMapInstance.getSource("live-vessels-display")?.loaded());
+  if (!livePanelText.includes("珠江口") || !livePanelText.includes("台湾海峡") || !livePanelText.includes("长江口")
+      || !(await page.locator("#aisCredits").innerText()).includes("AISHub contributors")) {
+    throw new Error("Missing coastal AIS shortcuts or credits.");
+  }
+  await page.locator('[data-live-layer="vessels"]').uncheck();
+  if (await page.evaluate(() => Boolean(window.__terrasysMapInstance.getSource("live-vessels-display")))
+      || await page.locator("#aisCredits").isVisible()) throw new Error("AIS image remained after disabling vessels.");
   await page.locator('[data-live-layer="earthquakes"]').check();
   await page.waitForFunction(() => document.querySelector('[data-live-count="earthquakes"]')?.textContent === "1 个");
   const liveLayerState = await page.evaluate(() => {

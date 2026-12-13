@@ -39,6 +39,8 @@ Do not commit:
 
 ## Publication workflow
 
+Refresh the [maintenance summary](../scripts/release-maintenance.py) with each release. After testing the deployment with coastal AIS enabled, run `python3 scripts/release-maintenance.py --base-url http://localhost:8080` on the host, substituting its actual listener. Review the output and commit it as `docs/maintenance/latest.json`. The report lists the tested commit, service health, pack checks, weather coverage and AIS sample counts. Zero means no eligible positions in that sample. Failed requests are marked `unavailable`. Keep vessel records, backups, raw logs and server addresses private. Routine maintenance never pushes to GitHub.
+
 Use a focused branch and explicit staging when the worktree also contains generated runtime changes:
 
 ```powershell

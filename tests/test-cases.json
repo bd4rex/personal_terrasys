@@ -163,9 +163,10 @@
       "area": "additional information layers",
       "risk": "Provider differences, cache regressions, or AIS decoding errors can break overlays or leak into the main map.",
       "profiles": ["static", "browser", "full", "recovery"],
-      "automation": ["tests/test_live_layers.py", "tests/ui-smoke.cjs", "tests/information-layer-console-smoke.cjs"],
+      "automation": ["tests/test_live_layers.py", "tests/test_ais_https.py", "tests/ui-smoke.cjs", "tests/information-layer-console-smoke.cjs"],
       "assertions": [
         "The runtime catalog stays no-key-only and declares all P0/P1 overlays.",
+        "Optional China coast AIS checks time, viewport, position type, source terms, cache and backoff. Display-only observations use a credited image removed when hidden.",
         "TTL caching, persistent enable/refresh settings, runtime health, antimeridian bounds, normalized USGS GeoJSON, and open AIS NMEA position decoding pass deterministic unit tests.",
         "The additional-layer entry mounts a selected source while contours remain available in the ordinary layer panel.",
         "The standalone console exposes all nine no-key sources and five keyed candidates, and its setting/test controls use their bounded APIs."

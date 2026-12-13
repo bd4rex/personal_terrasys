@@ -104,7 +104,7 @@ Role: the legacy low-zoom raster plus the zoom 0-7 multiscale vector PMTiles. Th
 
 Source: `https://open-meteo.com/`
 
-Role: refreshable seven-day snapshots for the current Jiangsu/Anhui city set, plus viewport-sampled CAMS air-quality and GloFAS river-discharge references. Open-Meteo/Copernicus attribution and the applicable CC BY terms are retained; the free API is used for this personal non-commercial installation. Weather snapshots are stored with source URLs and checksums in `products/weather/weather.manifest.json`.
+Role: refreshable seven-day snapshots for the cities in enabled map packs, plus viewport-sampled CAMS air-quality and GloFAS river-discharge references. Open-Meteo/Copernicus attribution and the applicable CC BY terms are retained; the free API is used for this personal non-commercial installation. Weather snapshots are stored with source URLs and checksums in `products/weather/weather.manifest.json`.
 
 ## Keyless additional information layers
 
@@ -115,6 +115,7 @@ Additional overlays are requested only after the user enables them, cropped to t
 - [GDACS API](https://www.gdacs.org/gdacsapi/): flood, volcano, drought, wildfire, and tropical-cyclone notices with GDACS attribution and report links; not a replacement for local official alerts.
 - [ADSB.lol](https://www.adsb.lol/): crowdsourced ADS-B aircraft positions under ODbL; incomplete coverage and not for aviation safety decisions.
 - [Norwegian Coastal Administration open AIS](https://www.kystverket.no/en/sea-transport-and-ports/ais/access-to-ais-data/): Norway-region TCP AIS and the official [Kystdatahuset HTTPS snapshot](https://kystdatahuset.kystverket.no/ws/swagger/index.html), under NLOD and subject to geographic/vessel disclosure limits; not for navigation decisions.
+- [Open Waters AIS](https://openwaters.io/api/ais/) supports anonymous personal non-commercial use. Credit the [volunteer database](https://openwaters.io/ais/faq/license/) under ODbL 1.0. Data from [AISHub contributors](https://www.aishub.net/terms) is displayed with attribution. Do not redistribute raw positions.
 - [NOAA NDBC](https://www.ndbc.noaa.gov/): latest ocean buoy and coastal-station observations; US public data.
 
 ## Kiwix, Wikipedia, and Wikivoyage ZIM

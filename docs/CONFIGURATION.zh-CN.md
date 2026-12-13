@@ -43,6 +43,10 @@ docker compose -f services/docker-compose.yml up -d --no-deps --force-recreate w
 
 仅在可信内网或 VPN 中开放服务。按[OSM 瓦片使用政策](https://operations.osmfoundation.org/policies/tiles/)和 [OpenFreeMap 的使用说明](https://openfreemap.org/)保留署名，禁止用此接口批量抓取瓦片。用 [`-LiveMapProviders` 测试](../tests/README.zh-CN.md)验证实际访问和回退。
 
+## 天气与 AIS
+
+在 `services/.env` 中用 `TERRASYS_WEATHER_PROXY` 指定宿主机天气任务的代理，用 `TERRASYS_AIS_PROXY` 指定 HTTPS 船位代理。两者均接受不带凭据的 `http://host:port`，独立于底图设置。连接失败时直连重试一次，收到 HTTP 拒绝时不重试。天气任务每次刷新读取配置，批次不完整时保留旧快照。个人使用可设置 `AIS_TRANSPORT=https` 和 `AIS_CHINA_COAST=true`，再按上节重建 API 与网页容器。详见 [AIS 覆盖和署名](ADDITIONAL_INFORMATION_LAYERS.zh-CN.md)。
+
 ## Compose 服务
 
 | 服务 | 持久数据 | 宿主机暴露 |
