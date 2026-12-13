@@ -31,6 +31,33 @@ function loadFunctions(context, names) {
   vm.runInContext(names.map(appFunction).join("\n"), context);
 }
 
+test("map workers resolve relay URLs on the current origin and leave other protocols intact", () => {
+  const context = vm.createContext({ window: { location: { origin: "http://map.test:8080" } } });
+  loadFunctions(context, ["mapRequest"]);
+  const path = "/api/map-tiles/openfreemap/rev/3/7/3.pbf";
+  assert.equal(context.mapRequest(path).url, "http://map.test:8080" + path);
+  for (const url of ["pmtiles://http://map.test/world.pmtiles", "/api/weather", "https://tiles.openfreemap.org/planet"]) {
+    assert.equal(context.mapRequest(url).url, url);
+  }
+});
+
+test("an online map needs a successful tile before cached visibility can indicate readiness", () => {
+  let source = {};
+  const state = { onlineMapEnabled: true, onlineMapStatus: "loading", map: { getSource: () => source }, loadedOnlineSources: new WeakSet() };
+  const context = vm.createContext({ state, onlineProvider: () => ({ sourceId: "online-osm" }) });
+  loadFunctions(context, ["onlineSourceReady"]);
+  const event = { sourceId: "online-osm", isSourceLoaded: true };
+  assert.equal(context.onlineSourceReady(event), false);
+  assert.equal(context.onlineSourceReady({ ...event, tile: { state: "errored" } }), false);
+  assert.equal(context.onlineSourceReady({ ...event, tile: { state: "loaded" } }), true);
+  assert.equal(context.onlineSourceReady(event), true);
+  state.onlineMapStatus = "degraded";
+  assert.equal(context.onlineSourceReady(event), false);
+  state.onlineMapStatus = "loading";
+  source = {};
+  assert.equal(context.onlineSourceReady(event), false);
+});
+
 async function liveFixture(styleLoaded = true) {
   let now = 1_000_000;
   let bounds = [0, 0, 1, 1];

@@ -58,6 +58,7 @@ const state = {
   onlineMapProvider: savedOnlineMapProvider,
   onlinePreferredProvider: savedOnlineMapProvider,
   onlineTileErrors: 0,
+  loadedOnlineSources: new WeakSet(),
   onlineVectorLayerIds: [],
   onlineFallbackAnnounced: false,
   onlineStatusTimer: null,
@@ -3014,6 +3015,10 @@ function setLiveLayersOpen(open) {
 
 function setOnlineMapStatus(status) {
   state.onlineMapStatus = status;
+  if (status === "degraded") {
+    clearTimeout(state.onlineStatusTimer);
+    state.loadedOnlineSources.delete(state.map?.getSource(onlineProvider().sourceId));
+  }
   ["osm", "esri-imagery", "opentopomap"].forEach((provider) => {
     const layerId = onlineProvider(provider).layerId;
     if (!state.map?.getLayer(layerId)) return;
@@ -5480,6 +5485,20 @@ function wireUi() {
   });
 }
 
+function onlineSourceReady(event) {
+  if (!state.onlineMapEnabled || state.onlineMapStatus === "degraded" || event.sourceId !== onlineProvider().sourceId) return false;
+  const source = state.map.getSource(event.sourceId);
+  if (!source) return false;
+  // Metadata and visibility events can report isSourceLoaded even when no tile succeeded.
+  if (event.tile?.state === "loaded") state.loadedOnlineSources.add(source);
+  return event.isSourceLoaded && state.loadedOnlineSources.has(source);
+}
+
+function mapRequest(url) {
+  // MapLibre vector workers cannot resolve relative TileJSON templates against the page.
+  return { url: url.startsWith("/api/map-tiles/") ? window.location.origin + url : url };
+}
+
 function wireMap() {
   const map = state.map;
   map.on("style.load", async () => {
@@ -5606,6 +5625,7 @@ function wireMap() {
       return provider === "opentopomap" && message.includes("tile.opentopomap.org");
     }) || null;
     if (state.onlineMapEnabled && failedProvider === state.onlineMapProvider) {
+      state.loadedOnlineSources.delete(map.getSource(onlineProvider().sourceId));
       state.onlineTileErrors += 1;
       if (state.onlineTileErrors >= 3) {
         if (failedProvider === "osm") {
@@ -5621,8 +5641,7 @@ function wireMap() {
     }
   });
   map.on("sourcedata", (event) => {
-    const expectedSource = onlineProvider().sourceId;
-    if (event.sourceId !== expectedSource || !state.onlineMapEnabled || !event.isSourceLoaded) return;
+    if (!onlineSourceReady(event)) return;
     clearTimeout(state.onlineStatusTimer);
     state.onlineTileErrors = 0;
     setOnlineMapStatus(state.onlineMapProvider === "openfreemap" ? "fallback" : "ready");
@@ -5727,6 +5746,7 @@ async function init() {
 
   state.map = new maplibregl.Map({
     container: "map",
+    transformRequest: mapRequest,
     center: initialCenter,
     zoom: initialZoom,
     minZoom: state.catalog.limits.minZoom,
