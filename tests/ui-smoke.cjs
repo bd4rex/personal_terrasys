@@ -411,8 +411,11 @@ fs.mkdirSync(outputDir, { recursive: true });
     throw new Error("The additional-information popover does not link to its standalone management console.");
   }
   await page.locator('[data-live-layer="vessels"]').check();
-  await page.waitForFunction(() => document.querySelector('[data-live-count="vessels"]')?.textContent === "2 个"
-    && window.__terrasysMapInstance.getSource("live-vessels-display")?.loaded());
+  await page.waitForFunction(() => {
+    const source = window.__terrasysMapInstance.getSource("live-vessels-display");
+    return document.querySelector('[data-live-count="vessels"]')?.textContent === "2 个"
+      && source?.loaded() && source.getCanvas().getContext("2d").getImageData(0, 0, 1, 1).data[3] > 0;
+  });
   if (!livePanelText.includes("珠江口") || !livePanelText.includes("台湾海峡") || !livePanelText.includes("长江口")
       || !(await page.locator("#aisCredits").innerText()).includes("AISHub contributors")) {
     throw new Error("Missing coastal AIS shortcuts or credits.");

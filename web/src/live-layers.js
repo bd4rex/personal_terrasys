@@ -225,19 +225,31 @@ export class LiveLayersModule {
     const properties = payload?.properties;
     const image = properties?.displayImage;
     const id = "live-vessels-display";
-    const existing = this.map.getSource(id);
-    if (image && this.map.getLayer("live-vessels")) {
-      if (!existing) {
-        this.map.addSource(id, { type: "image", url: image.url, coordinates: image.coordinates });
-        this.map.addLayer({ id, type: "raster", source: id, minzoom: 3, paint: { "raster-fade-duration": 0 } }, "live-vessels");
-      } else if (this.vesselImage !== image) {
-        existing.updateImage(image);
-      }
-      this.vesselImage = image;
-    } else if (existing) {
+    if (this.map.getSource(id) && this.vesselImage !== image) {
       if (this.map.getLayer(id)) this.map.removeLayer(id);
       this.map.removeSource(id);
+    }
+    if (!image) {
       this.vesselImage = null;
+    } else if (this.map.getLayer("live-vessels") && !this.map.getSource(id) && this.pendingImage !== image) {
+      // Decode as an image. The site's connect-src does not allow fetching data URLs.
+      this.pendingImage = image;
+      this.vesselImage = image;
+      const bitmap = new Image();
+      bitmap.src = image.url;
+      bitmap.decode().then(() => {
+        if (this.vesselImage !== image || !this.map.getLayer("live-vessels")) return;
+        const canvas = document.createElement("canvas");
+        canvas.width = bitmap.naturalWidth;
+        canvas.height = bitmap.naturalHeight;
+        canvas.getContext("2d").drawImage(bitmap, 0, 0);
+        this.map.addSource(id, { type: "canvas", canvas, animate: false, coordinates: image.coordinates });
+        this.map.addLayer({ id, type: "raster", source: id, minzoom: 3, paint: { "raster-fade-duration": 0 } }, "live-vessels");
+      }).catch(() => {
+        if (this.vesselImage === image) this.showToast("船位图像加载失败，请刷新图层");
+      }).finally(() => {
+        if (this.pendingImage === image) this.pendingImage = null;
+      });
     }
     if (this.aisCredits) {
       this.aisCredits.hidden = !properties?.count;
@@ -436,7 +448,7 @@ export class LiveLayersModule {
       const message = this.listElement.querySelector("[data-ais-message]");
       const meta = this.data.get(id)?.properties;
       if (message) message.textContent = !visible || status === "loading" ? "" : status === "unavailable" ? "AIS 服务暂不可用"
-        : meta?.message || (meta?.lastMessageAt ? `最近船位 ${readableTime(meta.lastMessageAt)}` : "");
+        : meta?.message || (meta?.lastMessageAt ? `最近船位 ${readableTime(meta.lastMessageAt)}（本地时间）` : "");
     }
     row.classList.toggle("unavailable", status === "unavailable");
     countElement.textContent = definition?.enabled === false ? "已停用" : !visible ? "关闭" : status === "loading" ? "更新中" : status === "connecting" ? "连接中" : status === "unavailable" ? "暂不可用" : `${this.counts.get(id) || 0} 个`;
