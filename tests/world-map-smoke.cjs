@@ -163,11 +163,15 @@ async function waitForVectorMap(page) {
   await page.goto(`${baseUrl}/?coverage=jiangsu`, { waitUntil: "load" });
   await page.waitForFunction(() => document.querySelector("#systemState")?.textContent === "本地在线", null, { timeout: 30000 });
   await page.waitForFunction(() => document.querySelector("#mapCoverageStatus")?.textContent.includes("江苏省已安装并启用"), null, { timeout: 15000 });
+  if (await page.evaluate(() => window.__terrasysMapInstance.getLayoutProperty("local-osm-carto-raster", "visibility")) !== "none") {
+    throw new Error("Local Carto competed with the online provider for connections.");
+  }
   await page.locator("#onlineMapShortcut").click();
   await page.locator('#mapSourcePopover [data-theme="osm-carto"]').click();
   if (await page.locator("#onlineMapShortcut").getAttribute("aria-pressed") !== "false") {
     throw new Error("Online OSM view did not turn off.");
   }
+  await page.waitForFunction(() => window.__terrasysMapInstance.getLayoutProperty("local-osm-carto-raster", "visibility") === "visible");
 
   const cartoLagPage = await browser.newPage({ viewport: { width: 1440, height: 900 } });
   let cartoLagTileRequests = 0;

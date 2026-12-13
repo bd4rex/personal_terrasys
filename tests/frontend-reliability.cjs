@@ -41,6 +41,24 @@ test("map workers resolve relay URLs on the current origin and leave other proto
   }
 });
 
+test("Carto releases tile connections during online loading and returns when the providers fail", () => {
+  const visibility = [];
+  const state = { onlineMapEnabled: true, map: {
+    getLayer: () => true,
+    setLayoutProperty: (id, key, value) => visibility.push(value)
+  } };
+  const context = vm.createContext({ state, osmCartoPackInViewport: () => true });
+  loadFunctions(context, ["syncCartoVisibility"]);
+  for (const status of ["loading", "ready", "fallback-loading", "fallback", "degraded"]) {
+    state.onlineMapStatus = status;
+    context.syncCartoVisibility();
+  }
+  state.onlineMapEnabled = false;
+  state.onlineMapStatus = "idle";
+  context.syncCartoVisibility();
+  assert.deepEqual(visibility, ["none", "none", "none", "none", "visible", "visible"]);
+});
+
 test("an online map needs a successful tile before cached visibility can indicate readiness", () => {
   let source = {};
   const state = { onlineMapEnabled: true, onlineMapStatus: "loading", map: { getSource: () => source }, loadedOnlineSources: new WeakSet() };

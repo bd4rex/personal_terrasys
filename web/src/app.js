@@ -2701,12 +2701,18 @@ function osmCartoPackInViewport() {
     && packBoundsIntersectViewport(pack, viewport)) || null;
 }
 
+function syncCartoVisibility() {
+  // Slow first renders must not occupy the same-origin connections needed by online tiles.
+  if (state.map?.getLayer("local-osm-carto-raster")) {
+    const offline = !state.onlineMapEnabled || state.onlineMapStatus === "degraded";
+    state.map.setLayoutProperty("local-osm-carto-raster", "visibility", offline && osmCartoPackInViewport() ? "visible" : "none");
+  }
+}
+
 function syncLocalBaseMapForViewport(coordinate = null) {
   const status = localBaseMapStatus(coordinate);
   state.localBaseMapMode = status.mode;
-  if (state.map?.getLayer("local-osm-carto-raster")) {
-    state.map.setLayoutProperty("local-osm-carto-raster", "visibility", osmCartoPackInViewport() ? "visible" : "none");
-  }
+  syncCartoVisibility();
   syncMapSourceControl();
   return status;
 }
@@ -3015,6 +3021,7 @@ function setLiveLayersOpen(open) {
 
 function setOnlineMapStatus(status) {
   state.onlineMapStatus = status;
+  syncCartoVisibility();
   if (status === "degraded") {
     clearTimeout(state.onlineStatusTimer);
     state.loadedOnlineSources.delete(state.map?.getSource(onlineProvider().sourceId));

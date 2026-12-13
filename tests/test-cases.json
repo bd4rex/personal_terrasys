@@ -210,7 +210,7 @@
         "Local Carto, OSM Standard, OpenFreeMap, regional PMTiles, and the world overview switch without rebuilding the full style.",
         "Offline startup issues no requests to either provider. The proxy restricts tile destinations and coordinates, preserves cache validation and excludes private headers.",
         "OSM returns a PNG. OpenFreeMap renders vector features on selection and after OSM failure. Default runs use local fixtures. LiveMapProviders verifies real PNG, TileJSON and PBF responses over the configured route.",
-        "Failure of both providers and Carto synchronization states retain the correct fallback.",
+        "Carto releases browser connections during online loading, returns in covered regions on offline selection, and retains the correct fallback during synchronization or outages.",
         "Viewport/polygon coverage avoids coastal, ocean, antimeridian, and low-zoom false prompts."
       ],
       "evidence": "Playwright output and targeted world-map screenshots."
